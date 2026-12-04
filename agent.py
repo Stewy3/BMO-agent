@@ -46,6 +46,9 @@ import ollama
 # --- WEB SEARCH (Using your working import) ---
 from duckduckgo_search import DDGS 
 
+# --- Fast Actions to save Ollama time ---
+from fast_actions import detect_fast_action
+
 # =========================================================================
 # 1. CONFIGURATION & CONSTANTS
 # =========================================================================
@@ -161,6 +164,7 @@ class BotStates:
     LISTENING = "listening"   
     THINKING = "thinking"     
     SPEAKING = "speaking"     
+    SINGING = "singing"     
     ERROR = "error"           
     CAPTURING = "capturing" 
     WARMUP = "warmup"       
@@ -251,8 +255,8 @@ class BotGUI:
         self.oww_model = None
         if os.path.exists(WAKE_WORD_MODEL):
             try:
-                self.oww_model = Model(wakeword_model_paths=[WAKE_WORD_MODEL])
-                print("[INIT] Wake Word Loaded.", flush=True)
+                self.oww_model = Model(wakeword_model_paths=[WAKE_WORD_MODEL], inference_framework="onnx")
+                print("[INIT] Wake Word Loaded (ONNX).", flush=True)
             except TypeError:
                 try:
                     self.oww_model = Model(wakeword_models=[WAKE_WORD_MODEL])
@@ -356,7 +360,7 @@ class BotGUI:
                 self.ptt_event.set()
 
     def handle_speaking_interrupt(self, event=None):
-        if self.current_state == BotStates.SPEAKING or self.current_state == BotStates.THINKING:
+        if self.current_state in [BotStates.SPEAKING, BotStates.SINGING, BotStates.THINKING]:
             self.interrupted.set()
             self.thinking_sound_active.clear()
             with self.tts_queue_lock:
@@ -368,7 +372,7 @@ class BotGUI:
 
     def load_animations(self):
         base_path = "faces"
-        states = ["idle", "listening", "thinking", "speaking", "error", "capturing", "warmup"] 
+        states = ["idle", "listening", "thinking", "speaking", "singing", "error", "capturing", "warmup"] 
         for state in states:
             folder = os.path.join(base_path, state)
             self.animations[state] = []
@@ -392,16 +396,19 @@ class BotGUI:
             return
 
         if self.current_state == BotStates.SPEAKING:
+            speed = 50
             if len(frames) > 1:
                 self.current_frame_index = random.randint(1, len(frames) - 1)
             else:
                 self.current_frame_index = 0 
+        elif self.current_state == BotStates.SINGING:
+            speed = 100
+            self.current_frame_index = (self.current_frame_index + 1) % len(frames)
         else:
+            speed = 500
             self.current_frame_index = (self.current_frame_index + 1) % len(frames)
 
         self.background_label.config(image=frames[self.current_frame_index])
-        
-        speed = 50 if self.current_state == BotStates.SPEAKING else 500
         self.master.after(speed, self.update_animation)
 
     def set_state(self, state, msg="", cam_path=None):
@@ -527,14 +534,14 @@ class BotGUI:
             print(f"[MUSIC] Selected: {song}", flush=True)
 
             # Stop the thinking sound before starting music
-            self.thinking_sound_active().clear()
+            self.thinking_sound_active.clear()
 
             try:
                 sd.stop()
             except Exception:
                 pass
 
-            self.set_state(BotStates.SPEAKING, "Playing music...")
+            self.set_state(BotStates.SINGING, "Playing music...")
 
             self.play_sound(song)
 
@@ -869,8 +876,38 @@ class BotGUI:
         threading.Thread(target=self._run_thinking_sound_loop, daemon=True).start()
         
         full_response_buffer = ""
-        sentence_buffer = "" 
-        
+        sentence_buffer = ""
+
+        # -------------------------------------------------------------
+        # FAST LOCAL ACTION ROUTER to bypass Ollama for simple commands
+        # -------------------------------------------------------------
+        if img_path is None:
+            fast_action = detect_fast_action(text)
+            if fast_action:
+                # Handle the fast action
+                print(f"[FAST ACTION] {fast_action}", flush=True)
+                self.thinking_sound_active.clear()
+                tool_result = self.execute_action_and_get_result(fast_action)
+
+                #Actions such as music already handle themselves
+                if tool_result == "ACTION_COMPLETE_NO_TTS":
+                    self.set_state(BotStates.IDLE, "Ready")
+                    return
+
+                if tool_result == "IMAGE_CAPTURE_TRIGGERED":
+                    new_img_path = self.capture_image()
+                    if new_img_path:
+                        self.chat_and_respond(text, img_path=new_img_path)
+                        return
+
+                if tool_result:
+                    self.set_state(BotStates.SPEAKING, "Speaking...")
+                    self.append_to_text(f"BOT: {tool_result}")
+                    with self.tts_queue_lock: self.tts_queue.append(tool_result)
+                    self.wait_for_tts()
+                    self.set_state(BotStates.IDLE, "Ready")
+                    return
+
         try:
             stream = ollama.chat(model=model_to_use, messages=messages, stream=True, options=OLLAMA_OPTIONS)
             
