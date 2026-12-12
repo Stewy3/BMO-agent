@@ -106,6 +106,7 @@ class WakeTranscriptTests(unittest.TestCase):
         bot.turn_id = 0
         bot.turn_timing = None
         bot.idle_timing = TimingTrace(0)
+        bot.wake_vad = None
         bot.master = Mock()
         bot.master.after.side_effect = lambda _ms, func, *args: func(*args)
         bot.master.after_idle.side_effect = lambda func: func()
@@ -123,12 +124,14 @@ class WakeTranscriptTests(unittest.TestCase):
     def test_wake_keeps_the_mic_and_shows_drafts_before_final_decode(self, _rate, _select, sd, live):
         bot = self.make_bot()
         bot.oww_model = Mock(prediction_buffer={"bmo": [0.9]})
+        bot.wake_vad = Mock()
+        bot.wake_vad.predict.side_effect = lambda frame, frame_size: float(frame.mean() > 500)
         mic = sd.InputStream.return_value
         mic.samplerate = 44100
         wake_frame = np.full((3528, 1), 4000, dtype=np.int16)
         speech_frame = np.full((2205, 1), 1000, dtype=np.int16)
-        silence = np.zeros_like(speech_frame)
-        mic.read.side_effect = [(wake_frame, False)] + [(speech_frame, False)] * 40 + [(silence, False)] * 30
+        background = np.full_like(speech_frame, 400)  # Above the old volume threshold.
+        mic.read.side_effect = [(wake_frame, False)] + [(speech_frame, False)] * 36 + [(background, False)] * 17
 
         decoder = live.return_value.__enter__.return_value
         drafts = {2205 * 18: "What", 2205 * 33: "What time"}
@@ -137,7 +140,7 @@ class WakeTranscriptTests(unittest.TestCase):
         def save(chunks, filename, rate):
             mic.close.assert_called_once()
             self.assertEqual(rate, 44100)
-            self.assertEqual(len(chunks), 70)
+            self.assertEqual(len(chunks), 53)
             np.testing.assert_array_equal(chunks[0], speech_frame.astype(np.float32) / 32768)
             self.assertEqual(bot.response_text.text, "BOT: Hello!\nYOU: What time\n")
             bot.chat_and_respond.assert_not_called()
@@ -149,10 +152,13 @@ class WakeTranscriptTests(unittest.TestCase):
         mic.close.assert_not_called()
         self.assertEqual(source, "WAKE")
         bot.begin_turn(source, started_at)
-        bot.run_turn(source, mic_owner)
+        with self.assertLogs("bmo") as logs:
+            bot.run_turn(source, mic_owner)
 
         sd.InputStream.assert_called_once()
+        bot.wake_vad.reset_states.assert_called_once()
         bot.set_hud_visible.assert_called_once_with(True)
+        self.assertTrue(any("stop=silence detector=silero last_speech_audio=1.800s" in line for line in logs.output))
         self.assertEqual(bot.response_text.text, "BOT: Hello!\nYOU: What time is it?\n")
         self.assertEqual(bot.response_text.state, "disabled")
         self.assertEqual(bot.response_text.draft, ())
@@ -191,6 +197,51 @@ class WakeTranscriptTests(unittest.TestCase):
         bot.chat_and_respond.assert_not_called()
 
     @patch("agent.LiveWhisper")
+    def test_wake_without_speech_times_out_without_ack_or_processing(self, live):
+        bot = self.make_bot()
+        bot.wake_vad = Mock()
+        bot.wake_vad.predict.return_value = 0.1
+        bot.save_audio_buffer = Mock()
+        background = np.full((800, 1), 400, dtype=np.int16)
+        mic = Mock(samplerate=16000)
+        mic.read.side_effect = [(background, False)] * 60  # 3 s of 50 ms blocks.
+        decoder = live.return_value.__enter__.return_value
+        decoder.advance.return_value = ""
+
+        with ExitStack() as owner, self.assertLogs("bmo") as logs:
+            owner.callback(mic.close)
+            bot.run_turn("WAKE", (mic, owner))
+
+        self.assertEqual(mic.read.call_count, 60)
+        self.assertTrue(any("stop=no_speech detector=silero" in line for line in logs.output))
+        self.assertTrue(all(call.args[2] == 0 for call in decoder.advance.call_args_list))
+        mic.close.assert_called_once()
+        bot.set_state.assert_called_with(BotStates.IDLE, "Heard nothing.")
+        bot.save_audio_buffer.assert_not_called()
+        bot.transcribe_audio.assert_not_called()
+        bot.chat_and_respond.assert_not_called()
+
+    @patch("agent.LiveWhisper")
+    def test_wake_still_limits_continuous_speech_to_thirty_seconds(self, live):
+        bot = self.make_bot()
+        bot.wake_vad = Mock()
+        bot.wake_vad.predict.return_value = 0.9
+        bot.save_audio_buffer = Mock(return_value="input.wav")
+        speech = np.full((800, 1), 1000, dtype=np.int16)
+        mic = Mock(samplerate=16000)
+        mic.read.return_value = speech, False
+        live.return_value.__enter__.return_value.advance.return_value = ""
+
+        with ExitStack() as owner, self.assertLogs("bmo") as logs:
+            owner.callback(mic.close)
+            bot.run_turn("WAKE", (mic, owner))
+
+        self.assertEqual(mic.read.call_count, 600)
+        mic.close.assert_called_once()
+        self.assertTrue(any("stop=limit detector=silero" in line for line in logs.output))
+        bot.chat_and_respond.assert_called_once_with("What time is it?", img_path=None)
+
+    @patch("agent.LiveWhisper")
     def test_failed_preview_still_runs_final_transcription(self, live):
         bot = self.make_bot()
         mic = Mock(samplerate=16000)
@@ -208,6 +259,8 @@ class WakeTranscriptTests(unittest.TestCase):
 
         decoder.advance.assert_called_once()
         mic.close.assert_called_once()
+        self.assertEqual(mic.read.call_count, 36)
         self.assertTrue(any("whisper_preview_failed" in entry for entry in logs.output))
+        self.assertTrue(any("stop=silence detector=rms" in entry for entry in logs.output))
         bot.transcribe_audio.assert_called_once_with("input.wav")
         bot.chat_and_respond.assert_called_once_with("What time is it?", img_path=None)

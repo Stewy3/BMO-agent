@@ -105,11 +105,18 @@ directory is ignored by Git.
 
 ### See what BMO hears
 Say your configured wake phrase (“Hey BMO,” pronounced “Hey Beemo,” with the
-BMO wake model), then speak normally. The text box opens and updates one gray `YOU:`
-line as Whisper recognizes your words. After about 1.5 seconds of silence,
-BMO replaces the draft with the final transcript and then responds to that
-text. The words can change as more audio comes in. Tap BMO's face to hide
-or show the text box again.
+BMO wake model). When the text box opens and BMO shows “I'm listening!”,
+you have three seconds to start speaking. The gray `YOU:` line updates as
+Whisper recognizes your words. Once you've started, about 0.8 seconds without
+speech ends recording and BMO plays its acknowledgement. BMO then replaces
+the draft with the final transcript and responds. If no speech starts within
+the three-second window, BMO returns to standby without sending anything.
+Tap BMO's face to hide or show the text box again.
+
+Wake turns use OpenWakeWord's local Silero model to distinguish speech from
+background sound. `setup.sh` provisions the model if missing; it uses the
+existing ONNX Runtime, without an extra Python package. If Silero is
+unavailable, BMO logs that it is using volume detection instead.
 
 Live previews reuse the local Whisper installation and require no extra model
 or service. Enter still starts and stops push-to-talk, which shows the
@@ -128,6 +135,10 @@ that turn. Stages can overlap: to measure Whisper or Ollama independently,
 subtract the `+…s` values of the matching start and end markers on the same
 turn. For wake-word turns, `whisper_preview_first` marks the first draft in
 the text box and `transcript_final` marks the text BMO will respond to.
+`record_closed` reports the stop reason and detector. When speech was detected,
+`last_speech_audio` is its last position in the recording and `tail` is the
+amount of audio captured after it. `ack_start` marks the acknowledgement
+playback call.
 Ollama's first reasoning output (when present) and first reply text
 have separate markers. For trigger-to-response latency, use `tts_audio_submit`; it marks when
 BMO hands the first audio buffer to the output stream, not when it becomes

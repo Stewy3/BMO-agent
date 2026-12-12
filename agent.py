@@ -66,6 +66,7 @@ from duckduckgo_search import DDGS
 
 # --- Fast Actions to save Ollama time ---
 from fast_actions import detect_fast_action
+from speech_endpoint import WakeSpeechDetector, load_silero
 from speech_transcription import (
     WHISPER_COMMAND,
     LiveWhisper,
@@ -300,6 +301,7 @@ class BotGUI:
         self.turn_id = 0
         self.idle_timing = TimingTrace(0)
         self.turn_timing = None
+        self.wake_vad = None
         
         # --- WAKE WORD INITIALIZATION ---
         LOG.info("[INIT] Loading Wake Word...")
@@ -687,6 +689,8 @@ class BotGUI:
 
     def safe_main_execution(self):
         try:
+            if self.oww_model is not None:
+                self.wake_vad = load_silero()
             self.warm_up_logic()
             self.tts_active.clear()
             self.tts_thread = threading.Thread(target=self._tts_worker, daemon=True)
@@ -856,12 +860,11 @@ class BotGUI:
 
     def record_voice_adaptive(self, filename="input.wav", wake_input=None):
         self.mark("record_prep", extra="mode=adaptive")
-        if wake_input is None:
-            time.sleep(0.5)
-            samplerate = choose_input_samplerate(INPUT_DEVICE_NAME, CURRENT_CONFIG.get("input_sample_rate"))
-        else:
-            stream, input_scope = wake_input
-            samplerate = int(stream.samplerate)
+        if wake_input is not None:
+            return self._record_wake_command(filename, wake_input)
+
+        time.sleep(0.5)
+        samplerate = choose_input_samplerate(INPUT_DEVICE_NAME, CURRENT_CONFIG.get("input_sample_rate"))
 
         silence_threshold = 0.006
         silence_duration = 1.5
@@ -875,58 +878,28 @@ class BotGUI:
         max_chunks = int(max_record_time / chunk_duration)
         recorded_chunks = 0
         silence_confirmed_at = None
-        last_voice_chunk = 0
 
-        def append_chunk(indata):
-            nonlocal silent_chunks, recorded_chunks, silence_confirmed_at, last_voice_chunk
+        def callback(indata, frames, time_info, status):
+            nonlocal silent_chunks, recorded_chunks, silence_confirmed_at
             volume_norm = np.linalg.norm(indata) / np.sqrt(len(indata))
             buffer.append(indata.copy())
             recorded_chunks += 1
             if volume_norm >= silence_threshold:
-                last_voice_chunk = recorded_chunks
                 silent_chunks = 0
             elif recorded_chunks >= 5:
                 silent_chunks += 1
                 if silent_chunks >= num_silent_chunks and silence_confirmed_at is None:
                     silence_confirmed_at = time.perf_counter()
 
-        def callback(indata, frames, time_info, status):
-            append_chunk(indata)
-
         try:
-            if wake_input is not None:
-                with LiveWhisper(samplerate) as decoder, input_scope:
-                    self.mark("record_opened", extra=f"stream=reused rate={samplerate}")
-                    preview_enabled = True
-                    last_draft = ""
-                    while not self.exiting and silence_confirmed_at is None and recorded_chunks < max_chunks:
-                        data, overflow = stream.read(chunk_size)
-                        if overflow:
-                            raise RuntimeError("Audio buffer overflow during command recording")
-                        append_chunk(data.astype(np.float32) / 32768)
-                        if preview_enabled:
-                            try:
-                                draft = decoder.advance(
-                                    buffer, recorded_chunks * chunk_size, last_voice_chunk * chunk_size,
-                                )
-                            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-                                self.mark("whisper_preview_failed", extra=f"error={str(e)!r}")
-                                preview_enabled = False
-                            else:
-                                if draft and draft != last_draft:
-                                    last_draft = draft
-                                    self.update_voice_transcript(draft)
-                if self.exiting:
-                    return None
-            else:
-                sd.stop()
-                time.sleep(0.2)
-                self.mark("record_open_start", extra=f"mode=adaptive rate={samplerate}")
-                with sd.InputStream(samplerate=samplerate, channels=1, callback=callback,
-                                    device=INPUT_DEVICE_NAME, blocksize=chunk_size):
-                    self.mark("record_opened")
-                    while silence_confirmed_at is None and recorded_chunks < max_chunks:
-                        sd.sleep(int(chunk_duration * 1000))
+            sd.stop()
+            time.sleep(0.2)
+            self.mark("record_open_start", extra=f"mode=adaptive rate={samplerate}")
+            with sd.InputStream(samplerate=samplerate, channels=1, callback=callback,
+                                device=INPUT_DEVICE_NAME, blocksize=chunk_size):
+                self.mark("record_opened")
+                while silence_confirmed_at is None and recorded_chunks < max_chunks:
+                    sd.sleep(int(chunk_duration * 1000))
         except Exception as e: 
             self.mark("record_failed", extra=f"mode=adaptive error={str(e)!r}")
             return None
@@ -936,6 +909,53 @@ class BotGUI:
         else:
             stop = "limit"
         self.mark("record_closed", extra=f"chunks={recorded_chunks} stop={stop}")
+        return self.save_audio_buffer(buffer, filename, samplerate)
+
+    def _record_wake_command(self, filename, wake_input):
+        stream, input_scope = wake_input
+        samplerate = int(stream.samplerate)
+        chunk_size = samplerate // 20  # 50 ms
+        max_frames = 30 * samplerate
+        buffer = []
+        try:
+            with LiveWhisper(samplerate) as decoder, input_scope:
+                detector = WakeSpeechDetector(samplerate, self.wake_vad)
+                self.mark("record_opened", extra=f"stream=reused rate={samplerate} detector={detector.backend}")
+                preview_enabled = True
+                last_draft = ""
+                while not self.exiting and detector.frames_read < max_frames:
+                    data, overflow = stream.read(min(chunk_size, max_frames - detector.frames_read))
+                    if overflow:
+                        raise RuntimeError("Audio buffer overflow during command recording")
+                    buffer.append(data.astype(np.float32) / 32768)
+                    detector.advance(data)
+                    if detector.stop_reason is not None:
+                        break
+                    if preview_enabled:
+                        try:
+                            draft = decoder.advance(buffer, detector.frames_read, detector.last_speech_frame)
+                        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                            self.mark("whisper_preview_failed", extra=f"error={str(e)!r}")
+                            preview_enabled = False
+                        else:
+                            if draft and draft != last_draft:
+                                last_draft = draft
+                                self.update_voice_transcript(draft)
+        except Exception as e:
+            self.mark("record_failed", extra=f"mode=wake error={str(e)!r}")
+            return None
+        if self.exiting:
+            return None
+
+        stop = detector.stop_reason or "limit"
+        details = f"chunks={len(buffer)} stop={stop} detector={detector.backend}"
+        if detector.last_speech_frame:
+            last_speech = detector.last_speech_frame / samplerate
+            tail = (detector.frames_read - detector.last_speech_frame) / samplerate
+            details += f" last_speech_audio={last_speech:.3f}s tail={tail:.3f}s"
+        self.mark("record_closed", extra=details)
+        if not detector.last_speech_frame:
+            return None
         return self.save_audio_buffer(buffer, filename, samplerate)
 
     def record_voice_ptt(self, filename="input.wav"):

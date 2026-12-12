@@ -8,11 +8,13 @@ Reference for the skill in `SKILL.md`. Edit this when the loop changes.
 
 1. `warm_up_logic` pins the text model in Ollama (`keep_alive=-1`) and plays a random greeting from `sounds/greeting_sounds/`.
 2. `detect_wake_word_or_ptt` listens until OpenWakeWord scores above `0.5`, Enter toggles push-to-talk, or stdin gets a line. If the model file is missing, the loop waits for push-to-talk only.
-3. Wake path keeps the mic stream open into `record_voice_adaptive` (stop
-   after ~1.5 s of silence, max 30 s). `LiveWhisper` decodes growing audio
-   snapshots on a worker; one draft at a time, with no pending backlog.
-   The drafts replace one `YOU:` line in the HUD. Push-to-talk records until
-   Enter again and has no live drafts.
+3. Wake path keeps the mic stream open into `record_voice_adaptive`.
+   `WakeSpeechDetector` uses Silero to allow up to 3 s for speech to start,
+   then stop after ~0.8 s without speech (max 30 s of capture). No speech
+   within the grace window returns to idle without acknowledgement or processing.
+   `LiveWhisper` decodes growing audio snapshots on a worker; one draft at
+   a time, with no pending backlog. The drafts replace one `YOU:` line in the
+   HUD. Push-to-talk records until Enter again and has no live drafts.
 4. The recording is written to WAV and an ack clip from `sounds/ack_sounds/` plays.
 5. `transcribe_audio` runs whisper-cli (English, 4 threads) on the full recording
    and joins all transcript segments. For a wake turn, the final text replaces
@@ -55,7 +57,9 @@ The agent prefixes its logs with UTC wall time (milliseconds). `[TIME]` markers
 also include the turn ID, elapsed monotonic time since the detected wake word
 or accepted push-to-talk keypress, and `dt` since the previous marker for that
 turn. Turn 0 is startup/idle. `trigger` is logged when the worker receives the
-trigger, so its elapsed time includes the trigger handoff.
+trigger, so its elapsed time includes the trigger handoff. Wake `record_closed`
+logs `stop` and `detector`, plus `last_speech_audio` (offset in the captured
+audio) and `tail` (audio captured since that frame) when speech was detected.
 `whisper_preview_first` and `transcript_final` mark the draft and final text
 updates in the HUD. `turn_end` marks the main-loop boundary; already-running TTS can
 finish after it, with its original turn ID. For wake-score debug logs, set
@@ -70,6 +74,12 @@ finish after it, with its original turn ID. For wake-score debug logs, set
 Input device comes from `config.json` `input_device` (name substring or index). `null` means PortAudio default. Sample rate tries `input_sample_rate`, then the device default, then 48000, 44100, 32000, 16000.
 
 Wake word always wants 16 kHz frames of 1280 samples. If the mic rate differs, the listen loop nearest-neighbor decimates. Prediction is skipped when peak amplitude is 200 or below.
+
+For wake-turn endpointing, OpenWakeWord's Silero ONNX model runs on one CPU
+thread in the capture worker. It receives 30 ms frames from a 16 kHz side
+stream; the native-rate recording still goes to Whisper. `setup.sh` provisions
+the matching weights only if absent. Missing weights or inference errors fall
+back to the volume threshold with the same timeouts.
 
 Piper is spawned per utterance: `./piper/piper --model <voice> --output-raw`. Playback is 22050 Hz mono int16, or resampled to the output device rate if 22050 is rejected.
 
