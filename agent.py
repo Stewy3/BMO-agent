@@ -11,6 +11,11 @@
 #  This project is a generic framework and includes no copyrighted assets.
 # =========================================================================
 
+if __name__ == "__main__":
+    from session_log import start_session_log
+
+    start_session_log()
+
 import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageTk
@@ -23,12 +28,25 @@ import random
 import re
 import sys
 import select
-import traceback
+import logging
 import atexit
 import datetime
 import warnings
 import wave
-import struct 
+from contextlib import ExitStack
+
+LOG = logging.getLogger("bmo")
+
+if __name__ == "__main__":
+    handler = logging.StreamHandler(sys.stdout)
+    formatter = logging.Formatter(
+        "%(asctime)s.%(msecs)03dZ %(message)s", "%Y-%m-%dT%H:%M:%S"
+    )
+    formatter.converter = time.gmtime
+    handler.setFormatter(formatter)
+    LOG.addHandler(handler)
+    LOG.setLevel(logging.DEBUG if os.getenv("BMO_DEBUG") == "1" else logging.INFO)
+    LOG.propagate = False
 
 # Suppress harmless library warnings
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="duckduckgo_search")
@@ -48,6 +66,34 @@ from duckduckgo_search import DDGS
 
 # --- Fast Actions to save Ollama time ---
 from fast_actions import detect_fast_action
+from speech_transcription import (
+    WHISPER_COMMAND,
+    LiveWhisper,
+    parse_whisper_output,
+    write_audio_wav,
+)
+
+class TimingTrace:
+    """Monotonic stage timing for a single turn (or for startup/idle)."""
+
+    def __init__(self, turn_id, started_at=None):
+        self.turn_id = turn_id
+        self.started_at = time.perf_counter() if started_at is None else started_at
+        self.last = self.started_at
+        self.lock = threading.Lock()
+
+    def mark(self, label, extra=""):
+        # Serialize sampling and emission so concurrent TTS and chat markers
+        # appear in the same order used to calculate dt.
+        with self.lock:
+            now = time.perf_counter()
+            delta = now - self.last
+            self.last = now
+            LOG.info(
+                "[TIME] turn=%d %s +%.3fs dt=%.3fs%s",
+                self.turn_id, label, now - self.started_at, delta,
+                f" {extra}" if extra else "",
+            )
 
 # =========================================================================
 # 1. CONFIGURATION & CONSTANTS
@@ -90,7 +136,7 @@ def load_config():
                 user_config = json.load(f)
                 config.update(user_config)
         except Exception as e:
-            print(f"Config Error: {e}. Using defaults.")
+            LOG.warning("Config Error: %s. Using defaults.", e)
     return config
 
 CURRENT_CONFIG = load_config()
@@ -105,32 +151,32 @@ def resolve_input_device(config):
     try:
         devices = sd.query_devices()
     except Exception as e:
-        print(f"[AUDIO] Device query failed: {e}", flush=True)
+        LOG.warning("[AUDIO] Device query failed: %s", e)
         return None
 
     if isinstance(requested, int) or (isinstance(requested, str) and requested.isdigit()):
         index = int(requested)
         if 0 <= index < len(devices):
             return index
-        print(f"[AUDIO] Input device index not found: {index}", flush=True)
+        LOG.warning("[AUDIO] Input device index not found: %s", index)
         return None
 
     requested_lower = str(requested).lower()
     for idx, dev in enumerate(devices):
-        print(f"[AUDIO DEBUG] Index {idx}: {dev.get('name')} (In: {dev.get('max_input_channels')})", flush=True) # DEBUG LINE
+        LOG.debug("[AUDIO] Index %d: %s (In: %s)", idx, dev.get("name"), dev.get("max_input_channels"))
         if dev.get("max_input_channels", 0) > 0 and requested_lower in dev.get("name", "").lower():
             return idx
 
-    print(f"[AUDIO] Input device name not found: {requested}", flush=True)
+    LOG.warning("[AUDIO] Input device name not found: %s", requested)
     return None
 
 INPUT_DEVICE_NAME = resolve_input_device(CURRENT_CONFIG)
 if INPUT_DEVICE_NAME is not None:
     try:
         device_info = sd.query_devices(INPUT_DEVICE_NAME)
-        print(f"[AUDIO] Using input device: {device_info.get('name', INPUT_DEVICE_NAME)}", flush=True)
+        LOG.info("[AUDIO] Using input device: %s", device_info.get("name", INPUT_DEVICE_NAME))
     except Exception:
-        print(f"[AUDIO] Using input device index: {INPUT_DEVICE_NAME}", flush=True)
+        LOG.info("[AUDIO] Using input device index: %s", INPUT_DEVICE_NAME)
 
 def choose_input_samplerate(device, preferred=None):
     candidates = []
@@ -138,11 +184,11 @@ def choose_input_samplerate(device, preferred=None):
         candidates.append(preferred)
     try:
         device_info = sd.query_devices(device)
-        print(f"[AUDIO DEBUG] Device Info: {device_info}", flush=True) # DEBUG
+        LOG.debug("[AUDIO] Device info: %s", device_info)
         if "default_samplerate" in device_info:
             candidates.append(int(device_info["default_samplerate"]))
     except Exception as e:
-        print(f"[AUDIO DEBUG] Query failed: {e}", flush=True)
+        LOG.warning("[AUDIO] Query failed: %s", e)
         pass
 
     candidates.extend([48000, 44100, 32000, 16000])
@@ -215,6 +261,7 @@ music_sounds_dir = "sounds/music_sounds"
 class BotGUI:
     BG_WIDTH, BG_HEIGHT = 800, 480 
     OVERLAY_WIDTH, OVERLAY_HEIGHT = 400, 300 
+    VOICE_DRAFT_TAG = "voice_draft"
 
     def __init__(self, master):
         self.master = master
@@ -239,6 +286,7 @@ class BotGUI:
         self.thinking_sound_active = threading.Event()
         
         self.last_ptt_time = 0 
+        self.ptt_started_at = None
         self.ptt_event = threading.Event()       
         self.recording_active = threading.Event() 
         self.interrupted = threading.Event() 
@@ -249,24 +297,27 @@ class BotGUI:
         self.tts_active = threading.Event()
         self.current_audio_process = None 
         self.exiting = False
+        self.turn_id = 0
+        self.idle_timing = TimingTrace(0)
+        self.turn_timing = None
         
         # --- WAKE WORD INITIALIZATION ---
-        print("[INIT] Loading Wake Word...", flush=True)
+        LOG.info("[INIT] Loading Wake Word...")
         self.oww_model = None
         if os.path.exists(WAKE_WORD_MODEL):
             try:
                 self.oww_model = Model(wakeword_model_paths=[WAKE_WORD_MODEL], inference_framework="onnx")
-                print("[INIT] Wake Word Loaded (ONNX).", flush=True)
+                LOG.info("[INIT] Wake Word Loaded (ONNX).")
             except TypeError:
                 try:
                     self.oww_model = Model(wakeword_models=[WAKE_WORD_MODEL])
-                    print("[INIT] Wake Word Loaded (New API).", flush=True)
+                    LOG.info("[INIT] Wake Word Loaded (New API).")
                 except Exception as e:
-                    print(f"[CRITICAL] Failed to load model: {e}")
+                    LOG.error("[INIT] Failed to load wake word model: %s", e)
             except Exception as e:
-                print(f"[CRITICAL] Failed to load model: {e}")
+                LOG.error("[INIT] Failed to load wake word model: %s", e)
         else:
-            print(f"[CRITICAL] Model not found: {WAKE_WORD_MODEL}")
+            LOG.error("[INIT] Wake word model not found: %s", WAKE_WORD_MODEL)
 
         # GUI Setup
         self.background_label = tk.Label(master)
@@ -278,6 +329,7 @@ class BotGUI:
         
         self.response_text = tk.Text(master, height=6, width=60, wrap=tk.WORD, 
                                      state=tk.DISABLED, bg="#ffffff", fg="#000000", font=('Arial', 12)) 
+        self.response_text.tag_configure(self.VOICE_DRAFT_TAG, foreground="#555555")
         
         self.status_var = tk.StringVar(value="Initializing...")
         self.status_label = ttk.Label(master, textvariable=self.status_var, background="#2e2e2e", foreground="white")
@@ -303,7 +355,7 @@ class BotGUI:
         if self.exiting:
             return
         self.exiting = True
-        print("\n--- SHUTDOWN SEQUENCE ---", flush=True)
+        LOG.info("--- SHUTDOWN SEQUENCE ---")
         if self.current_audio_process:
             try:
                 self.current_audio_process.terminate()
@@ -311,6 +363,7 @@ class BotGUI:
             except: pass
 
         self.recording_active.clear()
+        self.ptt_event.set()
         self.thinking_sound_active.clear()
         self.tts_active.clear() 
         
@@ -334,33 +387,38 @@ class BotGUI:
 
     def toggle_hud_visibility(self, event=None):
         try:
-            if self.response_text.winfo_ismapped():
-                self.response_text.place_forget()
-                self.status_label.place_forget()
-                self.exit_button.place_forget()
-            else:
-                self.response_text.place(relx=0.5, rely=0.82, anchor=tk.S)
-                self.status_label.place(relx=0.5, rely=1.0, anchor=tk.S, relwidth=1)
-                self.exit_button.place(x=10, y=10)
+            self.set_hud_visible(not self.response_text.winfo_ismapped())
         except tk.TclError: pass
 
+    def set_hud_visible(self, visible):
+        if visible:
+            self.response_text.place(relx=0.5, rely=0.82, anchor=tk.S)
+            self.status_label.place(relx=0.5, rely=1.0, anchor=tk.S, relwidth=1)
+            self.exit_button.place(x=10, y=10)
+        else:
+            self.response_text.place_forget()
+            self.status_label.place_forget()
+            self.exit_button.place_forget()
+
     def handle_ptt_toggle(self, event=None):
-        current_time = time.time()
+        current_time = time.perf_counter()
         if current_time - self.last_ptt_time < 0.5: 
             return 
         self.last_ptt_time = current_time
 
         if self.recording_active.is_set():
-            print("[PTT] Toggle OFF", flush=True)
+            self.mark("ptt_stop")
             self.recording_active.clear() 
         else:
             if self.current_state == BotStates.IDLE or "Wait" in self.status_var.get():
-                print("[PTT] Toggle ON", flush=True)
+                self.ptt_started_at = current_time
                 self.recording_active.set() 
+                LOG.info("[PTT] Toggle ON")
                 self.ptt_event.set()
 
     def handle_speaking_interrupt(self, event=None):
         if self.current_state in [BotStates.SPEAKING, BotStates.SINGING, BotStates.THINKING]:
+            self.mark("interrupt_requested")
             self.interrupted.set()
             self.thinking_sound_active.clear()
             with self.tts_queue_lock:
@@ -411,13 +469,34 @@ class BotGUI:
         self.background_label.config(image=frames[self.current_frame_index])
         self.master.after(speed, self.update_animation)
 
+    @property
+    def timing(self):
+        return self.turn_timing or self.idle_timing
+
+    def begin_turn(self, source, started_at):
+        self.turn_id += 1
+        self.turn_timing = TimingTrace(self.turn_id, started_at)
+        self.mark("trigger", extra=f"source={source}")
+
+    def mark(self, label, extra=""):
+        self.timing.mark(label, extra)
+
+    def queue_tts(self, text):
+        timing = self.timing
+        with self.tts_queue_lock:
+            self.tts_queue.append((text, timing))
+            timing.mark("tts_queued")
+
     def set_state(self, state, msg="", cam_path=None):
+        timing = self.timing
+
         def _update():
-            if msg: print(f"[STATE] {state.upper()}: {msg}", flush=True)
+            changed = self.current_state != state or (msg and msg != self.status_var.get())
             if self.current_state != state:
                 self.current_state = state
                 self.current_frame_index = 0
             if msg: self.status_var.set(msg)
+            if changed: timing.mark(f"state={state}", extra=msg)
             if cam_path and os.path.exists(cam_path) and state in [BotStates.THINKING, BotStates.SPEAKING]:
                 try:
                     img = Image.open(cam_path).resize((self.OVERLAY_WIDTH, self.OVERLAY_HEIGHT))
@@ -442,6 +521,43 @@ class BotGUI:
             
         self.master.after(0, _update)
 
+    def update_voice_transcript(self, text, *, final=False):
+        if self.exiting:
+            return False
+        timing = self.timing
+        rendered = threading.Event() if final else None
+
+        def _update():
+            try:
+                if self.exiting:
+                    return
+                draft = self.response_text.tag_ranges(self.VOICE_DRAFT_TAG)
+                self.response_text.config(state=tk.NORMAL)
+                try:
+                    if draft:
+                        self.response_text.delete(*draft)
+                    if text:
+                        index = draft[0] if draft else "end-1c"
+                        tags = () if final else (self.VOICE_DRAFT_TAG,)
+                        self.response_text.insert(index, f"YOU: {text}\n", tags)
+                    self.response_text.see(tk.END)
+                finally:
+                    self.response_text.config(state=tk.DISABLED)
+                if text and final:
+                    timing.mark("transcript_final")
+                elif text and not draft:
+                    timing.mark("whisper_preview_first")
+            finally:
+                if rendered is not None:
+                    self.master.after_idle(rendered.set)
+
+        self.master.after(0, _update)
+        if rendered is not None:
+            # The turn worker waits, leaving Tk free to redraw before routing.
+            while not self.exiting and not rendered.wait(0.05):
+                pass
+        return not self.exiting
+
     def _stream_to_text(self, chunk):
         def update_text_stream():
             self.response_text.config(state=tk.NORMAL)
@@ -455,6 +571,17 @@ class BotGUI:
     # =========================================================================
     
     def execute_action_and_get_result(self, action_data):
+        raw = action_data.get("action", "")
+        self.mark("action_start", extra=f"action={raw!r}")
+        try:
+            result = self._execute_action_and_get_result(action_data)
+        except Exception:
+            self.mark("action_failed", extra=f"action={raw!r}")
+            raise
+        self.mark("action_done", extra=f"action={raw!r}")
+        return result
+
+    def _execute_action_and_get_result(self, action_data):
         raw_action = action_data.get("action", "").lower().strip()
         value = action_data.get("value") or action_data.get("query")
         
@@ -476,7 +603,7 @@ class BotGUI:
         }
 
         action = ALIASES.get(raw_action, raw_action)
-        print(f"ACTION: {raw_action} -> {action}", flush=True)
+        LOG.info("ACTION: %r -> %r", raw_action, action)
 
         if action not in VALID_TOOLS:
             if value and isinstance(value, str) and len(value.split()) > 1:
@@ -488,7 +615,7 @@ class BotGUI:
             return f"The current time is {now}."
         
         elif action == "search_web":
-            print(f"Searching web for: {value}...", flush=True)
+            LOG.info("Searching web for: %s", value)
             try:
                 # 'us-en' region is often more stable for CLI queries
                 with DDGS() as ddgs:
@@ -497,19 +624,19 @@ class BotGUI:
                     try:
                         results = list(ddgs.news(value, region='us-en', max_results=1))
                         if results: 
-                            print(f"[DEBUG] Found News: {results[0].get('title')}", flush=True)
+                            LOG.info("[SEARCH] Found news: %s", results[0].get("title"))
                     except Exception as e: 
-                        print(f"[DEBUG] News Search Error: {e}", flush=True)
+                        LOG.warning("[SEARCH] News search error: %s", e)
                     
                     # 2. Text fallback
                     if not results:
-                        print("[DEBUG] No news found, trying text search...", flush=True)
+                        LOG.info("[SEARCH] No news found, trying text search...")
                         try: 
                             results = list(ddgs.text(value, region='us-en', max_results=1))
                             if results: 
-                                print(f"[DEBUG] Found Text: {results[0].get('title')}", flush=True)
+                                LOG.info("[SEARCH] Found text: %s", results[0].get("title"))
                         except Exception as e:
-                             print(f"[DEBUG] Text Search Error: {e}", flush=True)
+                            LOG.warning("[SEARCH] Text search error: %s", e)
 
                     if results:
                         r = results[0]
@@ -518,20 +645,20 @@ class BotGUI:
                         body = r.get('body', r.get('snippet', 'No Body'))
                         return f"SEARCH RESULTS for '{value}':\nTitle: {title}\nSnippet: {body[:300]}"
                     else: 
-                        print(f"[DEBUG] Search returned 0 results.", flush=True)
+                        LOG.info("[SEARCH] Search returned 0 results.")
                         return "SEARCH_EMPTY"
             except Exception as e:
-                print(f"[DEBUG] Connection/Library Error: {e}", flush=True)
+                LOG.warning("[SEARCH] Connection/library error: %s", e)
                 return "SEARCH_ERROR"
         
         elif action == "play_music":
             song = self.get_random_sound(music_sounds_dir)
 
             if not song:
-                print("[MUSIC] No .wav files found.", flush=True)
+                LOG.warning("[MUSIC] No .wav files found.")
                 return "ACTION_COMPLETE_NO_TTS"
 
-            print(f"[MUSIC] Selected: {song}", flush=True)
+            LOG.info("[MUSIC] Selected: %s", song)
 
             # Stop the thinking sound before starting music
             self.thinking_sound_active.clear()
@@ -543,9 +670,9 @@ class BotGUI:
 
             self.set_state(BotStates.SINGING, "Playing music...")
 
+            self.mark("music_start")
             self.play_sound(song)
-
-            print("[MUSIC] Song finished.", flush=True)
+            self.mark("music_done")
 
             return("ACTION_COMPLETE_NO_TTS")
 
@@ -565,46 +692,80 @@ class BotGUI:
             self.tts_thread = threading.Thread(target=self._tts_worker, daemon=True)
             self.tts_thread.start()
             
-            while True:
-                trigger_source = self.detect_wake_word_or_ptt()
-                if self.interrupted.is_set():
-                    self.interrupted.clear()
-                    self.set_state(BotStates.IDLE, "Resetting...")
-                    continue
-
-                self.set_state(BotStates.LISTENING, "I'm listening!")
-                
-                audio_file = None
-                if trigger_source == "PTT":
-                    audio_file = self.record_voice_ptt()
-                else:
-                    audio_file = self.record_voice_adaptive()
-                
-                if not audio_file: 
-                    self.set_state(BotStates.IDLE, "Heard nothing.")
-                    continue
-                
-                user_text = self.transcribe_audio(audio_file)
-                if not user_text:
-                    self.set_state(BotStates.IDLE, "Transcription empty.")
-                    continue
-                
-                self.append_to_text(f"YOU: {user_text}")
-                self.interrupted.clear()
-                self.chat_and_respond(user_text, img_path=None)
+            while not self.exiting:
+                trigger_source, started_at, wake_input = self.detect_wake_word_or_ptt()
+                try:
+                    if self.exiting:
+                        break
+                    self.begin_turn(trigger_source, started_at)
+                    self.run_turn(trigger_source, wake_input)
+                except Exception:
+                    self.mark("turn_failed")
+                    raise
+                finally:
+                    if wake_input is not None:
+                        wake_input[1].close()
+                    if self.turn_timing is not None:
+                        self.mark("turn_end", extra=f"interrupted={self.interrupted.is_set()}")
+                        self.turn_timing = None
                     
         except Exception as e:
-            traceback.print_exc()
-            self.set_state(BotStates.ERROR, f"Fatal Error: {str(e)[:40]}")
+            LOG.exception("Fatal error in BMO's main loop")
+            if not self.exiting:
+                self.set_state(BotStates.ERROR, f"Fatal Error: {str(e)[:40]}")
+
+    def run_turn(self, trigger_source, wake_input=None):
+        if self.interrupted.is_set():
+            self.interrupted.clear()
+            self.mark("turn_skipped", extra="reason=reset_after_interrupt")
+            self.set_state(BotStates.IDLE, "Resetting...")
+            return
+
+        live = trigger_source == "WAKE"
+        self.set_state(BotStates.LISTENING, "I'm listening!")
+        if live:
+            self.master.after(0, self.set_hud_visible, True)
+            audio_file = self.record_voice_adaptive(wake_input=wake_input)
+            if self.exiting:
+                return
+        elif trigger_source == "PTT":
+            audio_file = self.record_voice_ptt()
+        else:
+            audio_file = self.record_voice_adaptive()
+
+        if not audio_file:
+            if live and not self.update_voice_transcript("", final=True):
+                return
+            self.set_state(BotStates.IDLE, "Heard nothing.")
+            return
+
+        if live:
+            self.set_state(BotStates.LISTENING, "Checking what I heard...")
+        user_text = self.transcribe_audio(audio_file)
+        if live and not self.update_voice_transcript(user_text, final=True):
+            return
+        if not user_text:
+            self.set_state(BotStates.IDLE, "Transcription empty.")
+            return
+
+        if not live:
+            self.append_to_text(f"YOU: {user_text}")
+        self.interrupted.clear()
+        self.chat_and_respond(user_text, img_path=None)
 
     def warm_up_logic(self):
         self.set_state(BotStates.WARMUP, "Warming up brains...")
+        self.mark("warmup_start", extra=f"model={TEXT_MODEL}")
         try:
             ollama.generate(model=TEXT_MODEL, prompt="", keep_alive=-1)
         except Exception as e:
-            print(f"Failed to load {TEXT_MODEL}: {e}", flush=True)
+            LOG.error("Failed to load %s: %s", TEXT_MODEL, e)
+            self.mark("warmup_failed")
+        else:
+            self.mark("warmup_done")
+        self.mark("greeting_start")
         self.play_sound(self.get_random_sound(greeting_sounds_dir))
-        print("Models loaded.", flush=True)
+        self.mark("greeting_done")
 
     def detect_wake_word_or_ptt(self):
         self.set_state(BotStates.IDLE, "Waiting...")
@@ -613,9 +774,10 @@ class BotGUI:
         if self.oww_model: self.oww_model.reset()
 
         if self.oww_model is None:
+            self.mark("wake_ptt_only")
             self.ptt_event.wait()
             self.ptt_event.clear()
-            return "PTT"
+            return "PTT", self.ptt_started_at, None
 
         CHUNK_SIZE = 1280
         OWW_SAMPLE_RATE = 16000
@@ -635,110 +797,71 @@ class BotGUI:
         # Try to find a compatible block size and sample rate
         try:
             # First attempt: standard settings
-            self._listen_loop(stream_args, input_chunk_size, CHUNK_SIZE, use_resampling)
-        except StopIteration as si:
-            return str(si)
+            return self._listen_loop(stream_args, input_chunk_size, CHUNK_SIZE, use_resampling)
         except Exception as e:
-            print(f"[AUDIO] Stream failed with defaults: {e}. Retrying with loose settings...", flush=True)
+            LOG.warning("[AUDIO] Stream failed with defaults: %s. Retrying with loose settings...", e)
             try:
-                # Second attempt: Let PortAudio decide blocksize (0) and latency
-                stream_args["blocksize"] = 0 
-                stream_args["latency"] = "high"
-                # If blocksize is variable, we must read specific amounts manually or handle buffering.
-                # Simplest fallback: Just attempt small fixed block
+                # Retry with a small fixed block and more buffering.
                 stream_args["blocksize"] = 1024
-                use_resampling = True
-                
-                self._listen_loop(stream_args, 1024, CHUNK_SIZE, use_resampling)
-            except StopIteration as si:
-                return str(si)
+                stream_args["latency"] = "high"
+                return self._listen_loop(stream_args, 1024, CHUNK_SIZE, use_resampling=True)
             except Exception as e2:
-                print(f"[CRITICAL] Wake Word Stream Error: {e2}")
+                LOG.error("[AUDIO] Wake word stream error: %s", e2)
+                self.mark("wake_ptt_only")
                 self.ptt_event.wait()
-                return "PTT"
-        
-        return "WAKE"
+                return "PTT", self.ptt_started_at, None
 
     def _listen_loop(self, stream_args, input_chunk_size, target_chunk_size, use_resampling):
-        # Force software backend (no mmap) via environment variable if possible, 
-        # but here we can try to hint loop settings.
-        # However, the most effective fix for ALSA mmap issues is often just asking for 'blocksize=0' 
-        # and letting portaudio manage the buffering, OR very small chunks.
-        
-        # Let's try to be less aggressive with reads.
-        
-         with sd.InputStream(**stream_args) as stream:
-                print(f"[AUDIO] Listening with rate {stream_args['samplerate']} and block {stream_args['blocksize']}", flush=True)
-                
-                # Pre-allocate buffer for speed
-                # If blocksize is 0, we read what is available.
-                
-                while True:
-                    if self.ptt_event.is_set():
-                        self.ptt_event.clear()
-                        raise StopIteration("PTT")
+        sd.stop()
+        with ExitStack() as input_scope:
+            stream = sd.InputStream(**stream_args)
+            input_scope.callback(stream.close)
+            stream.start()
+            self.mark(
+                "wake_listening",
+                extra=f"rate={stream_args['samplerate']} block={stream_args['blocksize']}",
+            )
+            while not self.exiting:
+                if self.ptt_event.is_set():
+                    self.ptt_event.clear()
+                    return "PTT", self.ptt_started_at, None
 
-                    rlist, _, _ = select.select([sys.stdin], [], [], 0.001)
-                    if rlist: 
-                        sys.stdin.readline()
-                        raise StopIteration("CLI")
+                rlist, _, _ = select.select([sys.stdin], [], [], 0.001)
+                if rlist and sys.stdin.readline():
+                    return "CLI", time.perf_counter(), None
 
-                    # If fallback mode (blocksize 0), read fixed amount
-                    read_size = input_chunk_size
-                    if stream_args.get('blocksize') == 0:
-                        read_size = 1024 # Safe small read
-                    
-                    try:
-                        data, overflow = stream.read(read_size)
-                        if overflow:
-                            print("!", end="", flush=True) 
-                            # If we overflow excessively, raise error to trigger fallback to SAFE MODE (PulseAudio/Software)
-                            # We can use a simple counter attached to the function or object, but here raising immediately 
-                            # after a few in a row is safest.
-                            raise RuntimeError("Audio Buffer Overflow - Triggering Safe Mode")
-                    except Exception as e:
-                        # Convert uncatchable PaErrorCode wrapper to standard Exception if needed
-                        # But honestly, `raise e` should work... unless it's a SystemExit?
-                        # Let's wrap it in a new exception to be sure it bubbles up
-                        raise RuntimeError(f"Audio read failed: {e}")
+                data, overflow = stream.read(input_chunk_size)
+                if overflow:
+                    raise RuntimeError("Audio buffer overflow while listening for the wake word")
+                audio_data = data.reshape(-1)
+                if use_resampling:
+                    # Keep the wake path light enough to avoid Pi input overruns.
+                    indices = np.arange(target_chunk_size) * len(audio_data) // target_chunk_size
+                    audio_data = audio_data[indices]
 
-                    audio_data = np.frombuffer(data, dtype=np.int16)
+                current_max = np.max(np.abs(audio_data))
+                if current_max > 200:
+                    self.oww_model.predict(audio_data)
+                    for model, scores in self.oww_model.prediction_buffer.items():
+                        score = scores[-1]
+                        if score > WAKE_WORD_THRESHOLD:
+                            detected_at = time.perf_counter()
+                            LOG.info("[WAKE] Triggered on %r with score: %.2f", model, score)
+                            # Leave the mic open so the very next frames go into
+                            # the command recording, without including the wake frame.
+                            return "WAKE", detected_at, (stream, input_scope.pop_all())
+                        if score > 0.1:
+                            LOG.debug("[WAKE] Score: %.3f | Vol: %d", score, current_max)
+        return None, None, None
 
-                    # Ensure flattening for openwakeword compatibility
-                    if audio_data.ndim > 1:
-                        audio_data = audio_data.flatten()
-
-                    if use_resampling:
-                        # FAST RESAMPLING: Nearest-neighbor slicing instead of scipy.signal.resample
-                        # This avoids the CPU bottleneck that causes overflow (!!!!!!!) on Raspberry Pi
-                        step = len(audio_data) / target_chunk_size
-                        indices = np.arange(0, len(audio_data), step)[:target_chunk_size].astype(int)
-                        audio_data = audio_data[indices]
-                    
-                    # Convert to float for model prediction without needing heavy resampling logic
-                    # The wake word model needs 16000, which we just faked above.
-                    
-                    # Debug volume occasionally
-                    current_max = np.max(np.abs(audio_data))
-                    
-                    # Only predict if volume is significant to save CPU
-                    if current_max > 200: 
-                        prediction = self.oww_model.predict(audio_data)
-                        for mdl in self.oww_model.prediction_buffer.keys():
-                            score = list(self.oww_model.prediction_buffer[mdl])[-1]
-                            if score > 0.1: # Show potential triggers
-                                print(f"\r[Oww] Score: {score:.3f} | Vol: {current_max}   ", end="", flush=True)
-
-                            if score > WAKE_WORD_THRESHOLD:
-                                print(f"\n[WAKE] Triggered on '{mdl}' with score: {score:.2f}", flush=True)
-                                self.oww_model.reset() 
-                                return # Success
-
-
-    def record_voice_adaptive(self, filename="input.wav"):
-        print("Recording (Adaptive)...", flush=True)
-        time.sleep(0.5) 
-        samplerate = choose_input_samplerate(INPUT_DEVICE_NAME, CURRENT_CONFIG.get("input_sample_rate"))
+    def record_voice_adaptive(self, filename="input.wav", wake_input=None):
+        self.mark("record_prep", extra="mode=adaptive")
+        if wake_input is None:
+            time.sleep(0.5)
+            samplerate = choose_input_samplerate(INPUT_DEVICE_NAME, CURRENT_CONFIG.get("input_sample_rate"))
+        else:
+            stream, input_scope = wake_input
+            samplerate = int(stream.samplerate)
 
         silence_threshold = 0.006
         silence_duration = 1.5
@@ -751,36 +874,72 @@ class BotGUI:
         num_silent_chunks = int(silence_duration / chunk_duration)
         max_chunks = int(max_record_time / chunk_duration)
         recorded_chunks = 0
-        silence_started = False
+        silence_confirmed_at = None
+        last_voice_chunk = 0
+
+        def append_chunk(indata):
+            nonlocal silent_chunks, recorded_chunks, silence_confirmed_at, last_voice_chunk
+            volume_norm = np.linalg.norm(indata) / np.sqrt(len(indata))
+            buffer.append(indata.copy())
+            recorded_chunks += 1
+            if volume_norm >= silence_threshold:
+                last_voice_chunk = recorded_chunks
+                silent_chunks = 0
+            elif recorded_chunks >= 5:
+                silent_chunks += 1
+                if silent_chunks >= num_silent_chunks and silence_confirmed_at is None:
+                    silence_confirmed_at = time.perf_counter()
 
         def callback(indata, frames, time_info, status):
-            nonlocal silent_chunks, recorded_chunks, silence_started
-            volume_norm = np.linalg.norm(indata) / np.sqrt(len(indata))
-            buffer.append(indata.copy())  
-            recorded_chunks += 1
-            if recorded_chunks < 5: return 
-            if volume_norm < silence_threshold:
-                silent_chunks += 1
-                if silent_chunks >= num_silent_chunks: silence_started = True
-            else: silent_chunks = 0
+            append_chunk(indata)
 
         try:
-            # Explicitly close stream if it exists to free hardware
-            sd.stop()
-            time.sleep(0.2)
-            
-            with sd.InputStream(samplerate=samplerate, channels=1, callback=callback, 
-                                device=INPUT_DEVICE_NAME, blocksize=chunk_size): 
-                while not silence_started and recorded_chunks < max_chunks:
-                    sd.sleep(int(chunk_duration * 1000))
+            if wake_input is not None:
+                with LiveWhisper(samplerate) as decoder, input_scope:
+                    self.mark("record_opened", extra=f"stream=reused rate={samplerate}")
+                    preview_enabled = True
+                    last_draft = ""
+                    while not self.exiting and silence_confirmed_at is None and recorded_chunks < max_chunks:
+                        data, overflow = stream.read(chunk_size)
+                        if overflow:
+                            raise RuntimeError("Audio buffer overflow during command recording")
+                        append_chunk(data.astype(np.float32) / 32768)
+                        if preview_enabled:
+                            try:
+                                draft = decoder.advance(
+                                    buffer, recorded_chunks * chunk_size, last_voice_chunk * chunk_size,
+                                )
+                            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                                self.mark("whisper_preview_failed", extra=f"error={str(e)!r}")
+                                preview_enabled = False
+                            else:
+                                if draft and draft != last_draft:
+                                    last_draft = draft
+                                    self.update_voice_transcript(draft)
+                if self.exiting:
+                    return None
+            else:
+                sd.stop()
+                time.sleep(0.2)
+                self.mark("record_open_start", extra=f"mode=adaptive rate={samplerate}")
+                with sd.InputStream(samplerate=samplerate, channels=1, callback=callback,
+                                    device=INPUT_DEVICE_NAME, blocksize=chunk_size):
+                    self.mark("record_opened")
+                    while silence_confirmed_at is None and recorded_chunks < max_chunks:
+                        sd.sleep(int(chunk_duration * 1000))
         except Exception as e: 
-            print(f"[AUDIO ERROR] Adaptive Recording Failed: {e}", flush=True)
-            return None 
-        
+            self.mark("record_failed", extra=f"mode=adaptive error={str(e)!r}")
+            return None
+
+        if silence_confirmed_at is not None:
+            stop = f"silence close_after_detection={time.perf_counter() - silence_confirmed_at:.3f}s"
+        else:
+            stop = "limit"
+        self.mark("record_closed", extra=f"chunks={recorded_chunks} stop={stop}")
         return self.save_audio_buffer(buffer, filename, samplerate)
 
     def record_voice_ptt(self, filename="input.wav"):
-        print("Recording (PTT)...", flush=True)
+        self.mark("record_prep", extra="mode=ptt")
         time.sleep(0.5)
         samplerate = choose_input_samplerate(INPUT_DEVICE_NAME, CURRENT_CONFIG.get("input_sample_rate"))
 
@@ -792,50 +951,56 @@ class BotGUI:
             # This is critical on Pi 5 where hardware contention causes freezes
             sd.stop() 
             time.sleep(0.2)
+            self.mark("record_open_start", extra=f"mode=ptt rate={samplerate}")
             
             with sd.InputStream(samplerate=samplerate, channels=1, callback=callback, device=INPUT_DEVICE_NAME):
+                self.mark("record_opened")
                 while self.recording_active.is_set(): 
                     sd.sleep(50)
         except Exception as e: 
-            print(f"[AUDIO ERROR] PTT Recording Failed: {e}", flush=True)
+            self.mark("record_failed", extra=f"mode=ptt error={str(e)!r}")
             return None
-            
+
+        self.mark("record_closed", extra="mode=ptt")
         return self.save_audio_buffer(buffer, filename, samplerate)
 
     def save_audio_buffer(self, buffer, filename, samplerate=16000):
-        if not buffer: return None
-        audio_data = np.concatenate(buffer, axis=0).flatten()
-        audio_data = np.nan_to_num(audio_data, nan=0.0, posinf=0.0, neginf=0.0)
-        audio_data = (audio_data * 32767).astype(np.int16)
-        with wave.open(filename, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(samplerate)
-            wf.writeframes(audio_data.tobytes())
-        self.play_sound(self.get_random_sound(ack_sounds_dir))
+        if not buffer:
+            self.mark("record_empty")
+            return None
+        self.mark("wav_write_start")
+        try:
+            num_frames = write_audio_wav(filename, buffer, samplerate)
+        except (OSError, wave.Error) as e:
+            self.mark("wav_write_failed", extra=f"error={str(e)!r}")
+            return None
+        dur = num_frames / samplerate
+        self.mark("wav_written", extra=f"dur={dur:.2f}s rate={samplerate}")
+        ack = self.get_random_sound(ack_sounds_dir)
+        if ack:
+            self.mark("ack_start", extra=os.path.basename(ack))
+            self.play_sound(ack)
+            self.mark("ack_done")
         return filename
 
     def transcribe_audio(self, filename):
-        print("Transcribing...", flush=True)
+        self.mark("whisper_start")
         try:
             result = subprocess.run(
-                ["./whisper.cpp/build/bin/whisper-cli", "-m", "./whisper.cpp/models/ggml-base.en.bin", "-l", "en", "-t", "4", "-f", filename],
+                [*WHISPER_COMMAND, "-t", "4", "-f", filename],
                 capture_output=True, text=True
             )
-            transcription_lines = result.stdout.strip().split('\n')
-            if transcription_lines and transcription_lines[-1].strip():
-                last_line = transcription_lines[-1].strip()
-                if ']' in last_line: transcription = last_line.split("]")[1].strip()
-                else: transcription = last_line
-            else: transcription = ""
-            print(f"Heard: '{transcription}'", flush=True)
-            return transcription.strip()
+            transcription = parse_whisper_output(result.stdout) if result.returncode == 0 else ""
+            self.mark("whisper_done", extra=f"exit_code={result.returncode} empty={not transcription}")
+            LOG.info("Heard: %r", transcription)
+            return transcription
         except Exception as e:
-            print(f"Transcription Error: {e}")
+            self.mark("whisper_failed", extra=f"error={str(e)!r}")
             return ""
 
     def capture_image(self):
         self.set_state(BotStates.CAPTURING, "Watching...")
+        self.mark("camera_start")
         try:
             subprocess.run(["rpicam-still", "-t", "500", "-n", "--width", "640", "--height", "480", "-o", BMO_IMAGE_FILE], check=True)
             rotation = CURRENT_CONFIG.get("camera_rotation", 0)
@@ -843,9 +1008,10 @@ class BotGUI:
                 img = Image.open(BMO_IMAGE_FILE)
                 img = img.rotate(rotation, expand=True) 
                 img.save(BMO_IMAGE_FILE)
+            self.mark("camera_done")
             return BMO_IMAGE_FILE
         except Exception as e:
-            print(f"Camera Error: {e}")
+            self.mark("camera_failed", extra=f"error={str(e)!r}")
             return None
 
     # =========================================================================
@@ -854,11 +1020,12 @@ class BotGUI:
 
     def chat_and_respond(self, text, img_path=None):
         if "forget everything" in text.lower() or "reset memory" in text.lower():
+            self.mark("memory_reset_start")
             self.session_memory = []
             self.permanent_memory = [{"role": "system", "content": SYSTEM_PROMPT}]
             self.save_chat_history()
-            with self.tts_queue_lock: 
-                self.tts_queue.append("Okay. Memory wiped.")
+            self.mark("memory_reset_done")
+            self.queue_tts("Okay. Memory wiped.")
             self.set_state(BotStates.IDLE, "Memory Wiped")
             return
 
@@ -873,7 +1040,7 @@ class BotGUI:
             messages = self.permanent_memory + self.session_memory + [user_msg]
         
         self.thinking_sound_active.set()
-        threading.Thread(target=self._run_thinking_sound_loop, daemon=True).start()
+        threading.Thread(target=self._run_thinking_sound_loop, args=(self.timing,), daemon=True).start()
         
         full_response_buffer = ""
         sentence_buffer = ""
@@ -885,7 +1052,7 @@ class BotGUI:
             fast_action = detect_fast_action(text)
             if fast_action:
                 # Handle the fast action
-                print(f"[FAST ACTION] {fast_action}", flush=True)
+                self.mark("fast_action", extra=f"action={fast_action['action']}")
                 self.thinking_sound_active.clear()
                 tool_result = self.execute_action_and_get_result(fast_action)
 
@@ -903,19 +1070,29 @@ class BotGUI:
                 if tool_result:
                     self.set_state(BotStates.SPEAKING, "Speaking...")
                     self.append_to_text(f"BOT: {tool_result}")
-                    with self.tts_queue_lock: self.tts_queue.append(tool_result)
+                    self.queue_tts(tool_result)
                     self.wait_for_tts()
                     self.set_state(BotStates.IDLE, "Ready")
                     return
 
         try:
+            self.mark("llm_start", extra=f"model={model_to_use} vision={bool(img_path)}")
             stream = ollama.chat(model=model_to_use, messages=messages, stream=True, options=OLLAMA_OPTIONS)
             
             is_action_mode = False
+            seen_thinking = False
+            seen_content = False
             
             for chunk in stream:
                 if self.interrupted.is_set(): break 
-                content = chunk['message']['content']
+                message = chunk["message"]
+                content = message["content"]
+                if not seen_thinking and message.get("thinking"):
+                    self.mark("llm_first_reasoning")
+                    seen_thinking = True
+                if content and not seen_content:
+                    self.mark("llm_first_content")
+                    seen_content = True
                 full_response_buffer += content
                 
                 if '{"' in content or "action:" in content.lower():
@@ -936,8 +1113,10 @@ class BotGUI:
                 if any(punct in content for punct in ".!?\n"):
                     clean_sentence = sentence_buffer.strip()
                     if clean_sentence and re.search(r'[a-zA-Z0-9]', clean_sentence):
-                        with self.tts_queue_lock: self.tts_queue.append(clean_sentence)
+                        self.queue_tts(clean_sentence)
                     sentence_buffer = ""
+
+            self.mark("llm_done", extra=f"interrupted={self.interrupted.is_set()} tool={is_action_mode}")
 
             if is_action_mode:
                 action_data = self.extract_json_from_text(full_response_buffer)
@@ -950,7 +1129,7 @@ class BotGUI:
                         self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
                         self.append_to_text("BOT: ", newline=False)
                         self.append_to_text(chat_text, newline=True)
-                        with self.tts_queue_lock: self.tts_queue.append(chat_text)
+                        self.queue_tts(chat_text)
                         self.session_memory.append({"role": "assistant", "content": chat_text})
                         self.wait_for_tts()
                         self.set_state(BotStates.IDLE, "Ready")
@@ -965,7 +1144,6 @@ class BotGUI:
                     elif tool_result == "ACTION_COMPLETE_NO_TTS":
                         self.thinking_sound_active.clear()
 
-                        print("[ACTION] Completed. Returning to idle.", flush=True)
                         self.set_state(BotStates.IDLE, "Ready")
                         return
                     
@@ -975,7 +1153,7 @@ class BotGUI:
                         self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
                         self.append_to_text("BOT: ", newline=False)
                         self.append_to_text(fallback_text, newline=True)
-                        with self.tts_queue_lock: self.tts_queue.append(fallback_text)
+                        self.queue_tts(fallback_text)
 
                     elif tool_result == "SEARCH_EMPTY":
                         fallback_text = "I searched, but I couldn't find any news about that."
@@ -983,7 +1161,7 @@ class BotGUI:
                         self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
                         self.append_to_text("BOT: ", newline=False)
                         self.append_to_text(fallback_text, newline=True)
-                        with self.tts_queue_lock: self.tts_queue.append(fallback_text)
+                        self.queue_tts(fallback_text)
 
                     elif tool_result == "SEARCH_ERROR":
                         fallback_text = "I cannot reach the internet right now."
@@ -991,7 +1169,7 @@ class BotGUI:
                         self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
                         self.append_to_text("BOT: ", newline=False)
                         self.append_to_text(fallback_text, newline=True)
-                        with self.tts_queue_lock: self.tts_queue.append(fallback_text)
+                        self.queue_tts(fallback_text)
 
                     elif tool_result:
                         summary_prompt = [
@@ -1002,15 +1180,17 @@ class BotGUI:
                         self.set_state(BotStates.THINKING, "Reading...")
                         self.thinking_sound_active.set()
                         
+                        self.mark("llm_summary_start", extra=f"model={model_to_use}")
                         final_resp = ollama.chat(model=model_to_use, messages=summary_prompt, stream=False, options=OLLAMA_OPTIONS)
                         final_text = final_resp['message']['content']
+                        self.mark("llm_summary_done")
                         
                         self.thinking_sound_active.clear()
                         self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
                         
                         self.append_to_text("BOT: ", newline=False)
                         self.append_to_text(final_text, newline=True)
-                        with self.tts_queue_lock: self.tts_queue.append(final_text)
+                        self.queue_tts(final_text)
                         self.session_memory.append({"role": "assistant", "content": final_text})
             else:
                 self.append_to_text("")
@@ -1020,31 +1200,41 @@ class BotGUI:
             self.set_state(BotStates.IDLE, "Ready")
                 
         except Exception as e:
-            print(f"LLM Error: {e}")
+            self.mark("chat_failed", extra=f"error={str(e)!r}")
             self.set_state(BotStates.ERROR, "Brain Freeze!")
 
     def wait_for_tts(self):
-        while self.tts_queue or self.tts_active.is_set():
-            if self.interrupted.is_set(): break
+        while not self.interrupted.is_set():
+            with self.tts_queue_lock:
+                if not self.tts_queue and not self.tts_active.is_set():
+                    return
             time.sleep(0.1)
 
     def _tts_worker(self):
         while True:
-            text = None
             with self.tts_queue_lock:
-                if self.tts_queue: 
-                    text = self.tts_queue.pop(0)
-                    self.tts_active.set() 
-            if text: 
-                self.speak(text)
-                self.tts_active.clear() 
-            else: time.sleep(0.05)
+                item = self.tts_queue.pop(0) if self.tts_queue else None
+                if item is not None:
+                    self.tts_active.set()
+            if item is None:
+                time.sleep(0.05)
+                continue
 
-    def speak(self, text):
+            text, timing = item
+            timing.mark("tts_start")
+            try:
+                self.speak(text, timing)
+            finally:
+                timing.mark("tts_done")
+                self.tts_active.clear()
+
+    def speak(self, text, timing):
         clean = re.sub(r"[^\w\s,.!?:-]", "", text)
-        if not clean.strip(): return
+        if not clean.strip():
+            timing.mark("tts_skipped", extra="reason=empty")
+            return
         
-        print(f"[PIPER SPEAKING] '{clean}'", flush=True)
+        LOG.info("[PIPER SPEAKING] %r", clean)
         voice_model = CURRENT_CONFIG.get("voice_model", "piper/en_GB-semaine-medium.onnx")
         
         try:
@@ -1072,7 +1262,8 @@ class BotGUI:
             except:
                 use_native_rate = True
 
-            with sd.RawOutputStream(samplerate=native_rate if use_native_rate else PIPER_RATE, 
+            sent_audio = False
+            with sd.RawOutputStream(samplerate=native_rate if use_native_rate else PIPER_RATE,
                                     channels=1, dtype='int16', 
                                     device=None, latency='low', blocksize=2048) as stream:
                 while True:
@@ -1082,17 +1273,24 @@ class BotGUI:
                     
                     audio_chunk = np.frombuffer(data, dtype=np.int16)
                     if len(audio_chunk) > 0:
+                        if not sent_audio:
+                            timing.mark("tts_first_pcm")
                         self.current_volume = np.max(np.abs(audio_chunk))
                         if use_native_rate:
                             num_samples = int(len(audio_chunk) * (native_rate / PIPER_RATE))
                             audio_chunk = scipy.signal.resample(audio_chunk, num_samples).astype(np.int16)
+                        if not sent_audio:
+                            timing.mark("tts_audio_submit")
+                            sent_audio = True
                         stream.write(audio_chunk.tobytes())
                     else:
                         self.current_volume = 0
                 time.sleep(0.5) 
+            if not sent_audio and not self.interrupted.is_set():
+                timing.mark("tts_no_audio")
                     
         except Exception as e:
-            print(f"Audio Error: {e}")
+            timing.mark("tts_failed", extra=f"error={str(e)!r}")
         finally:
             self.current_volume = 0 
             if self.current_audio_process:
@@ -1100,11 +1298,14 @@ class BotGUI:
                 if self.current_audio_process.poll() is None: self.current_audio_process.terminate()
                 self.current_audio_process = None
 
-    def _run_thinking_sound_loop(self):
+    def _run_thinking_sound_loop(self, timing):
         time.sleep(0.5)
-        while self.thinking_sound_active.is_set():
+        while self.timing is timing and self.thinking_sound_active.is_set():
             sound = self.get_random_sound(thinking_sounds_dir)
-            if sound: self.play_sound(sound)
+            if sound:
+                timing.mark("thinking_sound_start")
+                self.play_sound(sound)
+                timing.mark("thinking_sound_done")
             for _ in range(50):
                 if not self.thinking_sound_active.is_set(): return
                 time.sleep(0.1)
@@ -1140,7 +1341,7 @@ class BotGUI:
             sd.play(audio, playback_rate)
             sd.wait() 
         except Exception as e:
-            print(f"[AUDIO ERROR] Failed to play {file_path}: {e}", flush=True)
+            LOG.error("[AUDIO] Failed to play %s: %s", file_path, e)
 
     def load_chat_history(self):
         if os.path.exists(MEMORY_FILE):
@@ -1157,7 +1358,7 @@ class BotGUI:
             json.dump([full[0]] + conv, f, indent=4)
 
 if __name__ == "__main__":
-    print("--- SYSTEM STARTING ---", flush=True)
+    LOG.info("--- SYSTEM STARTING ---")
     root = tk.Tk()
     app = BotGUI(root)
     root.mainloop()

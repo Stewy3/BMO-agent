@@ -8,9 +8,16 @@ Reference for the skill in `SKILL.md`. Edit this when the loop changes.
 
 1. `warm_up_logic` pins the text model in Ollama (`keep_alive=-1`) and plays a random greeting from `sounds/greeting_sounds/`.
 2. `detect_wake_word_or_ptt` listens until OpenWakeWord scores above `0.5`, Enter toggles push-to-talk, or stdin gets a line. If the model file is missing, the loop waits for push-to-talk only.
-3. Wake path records with `record_voice_adaptive` (stop after ~1.5 s of silence, max 30 s). Push-to-talk records until Enter again.
-4. `transcribe_audio` shells out to whisper-cli, English, 4 threads, and keeps the text after the last timestamp bracket.
-5. An ack clip from `sounds/ack_sounds/` plays, then `chat_and_respond`.
+3. Wake path keeps the mic stream open into `record_voice_adaptive` (stop
+   after ~1.5 s of silence, max 30 s). `LiveWhisper` decodes growing audio
+   snapshots on a worker; one draft at a time, with no pending backlog.
+   The drafts replace one `YOU:` line in the HUD. Push-to-talk records until
+   Enter again and has no live drafts.
+4. The recording is written to WAV and an ack clip from `sounds/ack_sounds/` plays.
+5. `transcribe_audio` runs whisper-cli (English, 4 threads) on the full recording
+   and joins all transcript segments. For a wake turn, the final text replaces
+   the draft before `chat_and_respond` runs. If a draft decode fails, the final
+   pass still runs; if the final transcript is empty, nothing is sent.
 
 Space during speaking, singing, or thinking sets `interrupted`, clears the TTS queue, and kills the Piper process.
 
@@ -42,6 +49,18 @@ Sentinels from `execute_action_and_get_result`:
 
 Vision messages are a single user turn with `images`. They do not include chat memory.
 
+## Timing logs
+
+The agent prefixes its logs with UTC wall time (milliseconds). `[TIME]` markers
+also include the turn ID, elapsed monotonic time since the detected wake word
+or accepted push-to-talk keypress, and `dt` since the previous marker for that
+turn. Turn 0 is startup/idle. `trigger` is logged when the worker receives the
+trigger, so its elapsed time includes the trigger handoff.
+`whisper_preview_first` and `transcript_final` mark the draft and final text
+updates in the HUD. `turn_end` marks the main-loop boundary; already-running TTS can
+finish after it, with its original turn ID. For wake-score debug logs, set
+`BMO_DEBUG=1`.
+
 ## Memory
 
 `memory.json` is a list of chat messages. Index 0 is the system prompt captured at last save or reset. `save_chat_history` keeps the system message plus the last 10 conversation turns. Session memory is appended in the process and only some paths write the assistant turn back (streamed chat and the summary path). Fast actions that speak a tool result do not append to `session_memory`.
@@ -62,7 +81,9 @@ Thinking clips loop from `sounds/thinking_sounds/` while `thinking_sound_active`
 
 PNGs in `faces/<state>/` are resized to 800×480 and cycled every 500 ms, except speaking (random frame, 50 ms) and singing (sequential, 100 ms). Missing art falls back to idle, then a blue frame.
 
-Click the face to show or hide the transcript, status line, and Exit button. Camera overlay appears during thinking and speaking when an image path is set.
+The transcript HUD opens on a wake-word turn. Click the face to show or hide
+the transcript, status line, and Exit button. Camera overlay appears during
+thinking and speaking when an image path is set.
 
 ## Config keys that matter
 

@@ -13,6 +13,7 @@ This project turns a Raspberry Pi into a fully functional, conversational AI age
 
 * **100% Local Intelligence**: Powered by **Ollama** (LLM) and **Whisper.cpp** (Speech-to-Text). No API fees, no cloud data usage.
 * **Open Source Wake Word**: Wakes up to your custom model using **OpenWakeWord** (Offline & Free). No access keys required.
+* **Live Speech Transcript**: See what BMO is hearing in the text box as you speak after the wake word.
 * **Hardware-Aware Audio**: Automatically detects your microphone's sample rate and resamples audio on the fly to prevent ALSA errors.
 * **Smart Web Search**: Uses DuckDuckGo to find real-time news and information when the LLM doesn't know the answer.
 * **Reactive Faces**: The GUI updates the character's face based on its state (Listening, Thinking, Speaking, Idle).
@@ -96,6 +97,42 @@ The setup script downloads a default wake word ("Hey Jarvis"). To use your own:
 source venv/bin/activate
 python agent.py
 ```
+
+You can also run `bash start_agent.sh`. Both commands keep output visible in
+the terminal and save a copy of stdout and stderr to a new timestamped
+`logs/bmo-*.log` file. BMO prints the file path at startup. The `logs/`
+directory is ignored by Git.
+
+### See what BMO hears
+Say your configured wake phrase (“Hey BMO,” pronounced “Hey Beemo,” with the
+BMO wake model), then speak normally. The text box opens and updates one gray `YOU:`
+line as Whisper recognizes your words. After about 1.5 seconds of silence,
+BMO replaces the draft with the final transcript and then responds to that
+text. The words can change as more audio comes in. Tap BMO's face to hide
+or show the text box again.
+
+Live previews reuse the local Whisper installation and require no extra model
+or service. Enter still starts and stops push-to-talk, which shows the
+transcript after recording. Space interrupts a response.
+
+### Measure a turn on the Pi
+Start BMO from a terminal on the Pi desktop and use the session log path
+printed at startup. Use the wake word or press Enter in the BMO window to start
+push-to-talk (press Enter again to stop). Try “What time is it?” for a fast action and
+“Tell me a joke” for a streamed Ollama response. Space interrupts a response.
+
+BMO log lines start with a UTC timestamp to millisecond precision. On `[TIME]`
+lines, `turn=N` groups one request (`0` is startup or idle), `+…s` measures
+from the trigger, and `dt=…s` measures from the previous timing marker in
+that turn. Stages can overlap: to measure Whisper or Ollama independently,
+subtract the `+…s` values of the matching start and end markers on the same
+turn. For wake-word turns, `whisper_preview_first` marks the first draft in
+the text box and `transcript_final` marks the text BMO will respond to.
+Ollama's first reasoning output (when present) and first reply text
+have separate markers. For trigger-to-response latency, use `tts_audio_submit`; it marks when
+BMO hands the first audio buffer to the output stream, not when it becomes
+audible at the speaker. Output from native libraries and subprocesses may
+appear without BMO's timestamp.
 
 ---
 
