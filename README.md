@@ -122,6 +122,12 @@ Live previews reuse the local Whisper installation and require no extra model
 or service. Enter still starts and stops push-to-talk, which shows the
 transcript after recording. Space interrupts a response.
 
+### Stop a song
+Ask BMO to “play some music.” While it sings, tap **Stop singing** in the
+upper-right corner (it stays visible when the text box is hidden), or press
+Space in the BMO window. BMO returns to standby and is ready for the next
+wake word or push-to-talk command.
+
 ### Measure a turn on the Pi
 Start BMO from a terminal on the Pi desktop and use the session log path
 printed at startup. Use the wake word or press Enter in the BMO window to start
@@ -142,7 +148,9 @@ playback call.
 Ollama's first reasoning output (when present) and first reply text
 have separate markers. For trigger-to-response latency, use `tts_audio_submit`; it marks when
 BMO hands the first audio buffer to the output stream, not when it becomes
-audible at the speaker. Output from native libraries and subprocesses may
+audible at the speaker. For songs, compare `music_stop_requested` with
+`music_done` on the same turn to measure time to release the audio stream.
+Output from native libraries and subprocesses may
 appear without BMO's timestamp.
 
 ---

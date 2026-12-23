@@ -21,7 +21,9 @@ Reference for the skill in `SKILL.md`. Edit this when the loop changes.
    the draft before `chat_and_respond` runs. If a draft decode fails, the final
    pass still runs; if the final transcript is empty, nothing is sent.
 
-Space during speaking, singing, or thinking sets `interrupted`, clears the TTS queue, and kills the Piper process.
+Space during speaking or thinking sets `interrupted`, clears the TTS queue,
+and kills the Piper process. During singing, Space and the **Stop singing**
+button cancel only the current song, allowing the next turn to run normally.
 
 Exit (Escape or the Exit button) saves memory, unloads the text model (`keep_alive=0`), and stops audio.
 
@@ -47,7 +49,11 @@ Sentinels from `execute_action_and_get_result`:
 | `SEARCH_EMPTY` / `SEARCH_ERROR` | Fixed spoken fallbacks. DuckDuckGo tries news, then text, region `us-en`, one result. |
 | any other string | Summarize with the LLM and speak it. |
 
-`play_music` picks a random wav in `sounds/music_sounds/`, stops the thinking loop, sets state `singing`, and plays the file with `sounddevice`.
+`play_music` picks a random WAV in `sounds/music_sounds/`, stops the thinking
+loop, and sets state `singing`. The turn worker owns the playback stream,
+aborts queued song audio on cancellation, and closes the stream before
+returning to idle. The same turn logs `music_stop_requested` (button, Space,
+or shutdown) and `music_done` (`finished`, `stopped`, or `error`).
 
 Vision messages are a single user turn with `images`. They do not include chat memory.
 
@@ -93,7 +99,8 @@ PNGs in `faces/<state>/` are resized to 800×480 and cycled every 500 ms, except
 
 The transcript HUD opens on a wake-word turn. Click the face to show or hide
 the transcript, status line, and Exit button. Camera overlay appears during
-thinking and speaking when an image path is set.
+thinking and speaking when an image path is set. The **Stop singing** button
+is independent of the HUD.
 
 ## Config keys that matter
 

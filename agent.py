@@ -96,6 +96,21 @@ class TimingTrace:
                 f" {extra}" if extra else "",
             )
 
+
+class MusicPlayback:
+    """Cancellation and cleanup for one song, tied to its original turn."""
+
+    def __init__(self, timing):
+        self.timing = timing
+        self.cancelled = threading.Event()
+        self.finished = threading.Event()
+
+    def request_stop(self, source):
+        # Callers hold the BotGUI music lock so only the first request logs.
+        if not self.cancelled.is_set():
+            self.timing.mark("music_stop_requested", extra=f"source={source}")
+            self.cancelled.set()
+
 # =========================================================================
 # 1. CONFIGURATION & CONSTANTS
 # =========================================================================
@@ -273,7 +288,6 @@ class BotGUI:
         # Inputs
         master.bind('<Return>', self.handle_ptt_toggle)
         master.bind('<space>', self.handle_speaking_interrupt)
-        atexit.register(self.safe_exit)
         
         # State
         self.current_state = BotStates.WARMUP
@@ -285,6 +299,9 @@ class BotGUI:
         self.permanent_memory = self.load_chat_history()
         self.session_memory = []
         self.thinking_sound_active = threading.Event()
+        self.thinking_audio_lock = threading.Lock()
+        self.music_lock = threading.Lock()
+        self.music_playback = None
         
         self.last_ptt_time = 0 
         self.ptt_started_at = None
@@ -337,6 +354,9 @@ class BotGUI:
         self.status_label = ttk.Label(master, textvariable=self.status_var, background="#2e2e2e", foreground="white")
         
         self.exit_button = ttk.Button(master, text="Exit & Save", command=self.safe_exit)
+        self.stop_music_button = ttk.Button(master, text="Stop singing", takefocus=False)
+        master.protocol("WM_DELETE_WINDOW", self.safe_exit)
+        atexit.register(self.safe_exit)
 
         self.load_animations()
         self.update_animation() 
@@ -354,10 +374,18 @@ class BotGUI:
         except: return None
 
     def safe_exit(self):
-        if self.exiting:
-            return
-        self.exiting = True
+        with self.music_lock:
+            if self.exiting:
+                return
+            self.exiting = True
+            music = self.music_playback
+            if music is not None:
+                music.request_stop("shutdown")
         LOG.info("--- SHUTDOWN SEQUENCE ---")
+        try:
+            self.stop_music_button.place_forget()
+        except tk.TclError:
+            pass
         if self.current_audio_process:
             try:
                 self.current_audio_process.terminate()
@@ -368,6 +396,10 @@ class BotGUI:
         self.ptt_event.set()
         self.thinking_sound_active.clear()
         self.tts_active.clear() 
+
+        # Keep the daemon worker alive long enough to abort/close its stream.
+        if music is not None:
+            music.finished.wait(timeout=1)
         
         self.save_chat_history()
         
@@ -418,17 +450,29 @@ class BotGUI:
                 LOG.info("[PTT] Toggle ON")
                 self.ptt_event.set()
 
+    def request_music_stop(self, music):
+        with self.music_lock:
+            if self.music_playback is music:
+                music.request_stop("button")
+
     def handle_speaking_interrupt(self, event=None):
-        if self.current_state in [BotStates.SPEAKING, BotStates.SINGING, BotStates.THINKING]:
+        with self.music_lock:
+            music = self.music_playback
+            if music is not None or self.current_state == BotStates.SINGING:
+                if music is not None:
+                    music.request_stop("space")
+                return "break"
+            if self.current_state not in (BotStates.SPEAKING, BotStates.THINKING):
+                return
             self.mark("interrupt_requested")
             self.interrupted.set()
-            self.thinking_sound_active.clear()
-            with self.tts_queue_lock:
-                self.tts_queue.clear()
-            if self.current_audio_process:
-                try: self.current_audio_process.terminate()
-                except: pass
-            self.set_state(BotStates.IDLE, "Interrupted.")
+        self.thinking_sound_active.clear()
+        with self.tts_queue_lock:
+            self.tts_queue.clear()
+        if self.current_audio_process:
+            try: self.current_audio_process.terminate()
+            except: pass
+        self.set_state(BotStates.IDLE, "Interrupted.")
 
     def load_animations(self):
         base_path = "faces"
@@ -489,16 +533,23 @@ class BotGUI:
             self.tts_queue.append((text, timing))
             timing.mark("tts_queued")
 
-    def set_state(self, state, msg="", cam_path=None):
+    def set_state(self, state, msg="", cam_path=None, *, music=None):
         timing = self.timing
 
         def _update():
+            if self.exiting or (music is not None and self.music_playback is not music):
+                return
             changed = self.current_state != state or (msg and msg != self.status_var.get())
             if self.current_state != state:
                 self.current_state = state
                 self.current_frame_index = 0
             if msg: self.status_var.set(msg)
             if changed: timing.mark(f"state={state}", extra=msg)
+            if music is not None:
+                self.stop_music_button.configure(command=lambda: self.request_music_stop(music))
+                self.stop_music_button.place(relx=1.0, x=-10, y=10, anchor=tk.NE, width=140, height=46)
+            else:
+                self.stop_music_button.place_forget()
             if cam_path and os.path.exists(cam_path) and state in [BotStates.THINKING, BotStates.SPEAKING]:
                 try:
                     img = Image.open(cam_path).resize((self.OVERLAY_WIDTH, self.OVERLAY_HEIGHT))
@@ -661,22 +712,8 @@ class BotGUI:
                 return "ACTION_COMPLETE_NO_TTS"
 
             LOG.info("[MUSIC] Selected: %s", song)
-
-            # Stop the thinking sound before starting music
-            self.thinking_sound_active.clear()
-
-            try:
-                sd.stop()
-            except Exception:
-                pass
-
-            self.set_state(BotStates.SINGING, "Playing music...")
-
-            self.mark("music_start")
-            self.play_sound(song)
-            self.mark("music_done")
-
-            return("ACTION_COMPLETE_NO_TTS")
+            self.play_music(song)
+            return "ACTION_COMPLETE_NO_TTS"
 
         elif action == "capture_image":
              return "IMAGE_CAPTURE_TRIGGERED"
@@ -1324,7 +1361,7 @@ class BotGUI:
             sound = self.get_random_sound(thinking_sounds_dir)
             if sound:
                 timing.mark("thinking_sound_start")
-                self.play_sound(sound)
+                self.play_sound(sound, thinking_timing=timing)
                 timing.mark("thinking_sound_done")
             for _ in range(50):
                 if not self.thinking_sound_active.is_set(): return
@@ -1336,7 +1373,85 @@ class BotGUI:
             return os.path.join(directory, random.choice(files)) if files else None
         return None
 
-    def play_sound(self, file_path):
+    def play_music(self, file_path):
+        with self.music_lock:
+            if self.exiting or self.interrupted.is_set():
+                return
+            music = MusicPlayback(self.timing)
+            self.music_playback = music
+            music.timing.mark("music_start")
+
+        failed = False
+        try:
+            self.thinking_sound_active.clear()
+            with self.thinking_audio_lock:
+                sd.stop()
+            if not music.cancelled.is_set():
+                self.set_state(BotStates.SINGING, "Playing music...", music=music)
+                self._play_music_stream(file_path, music.cancelled)
+        except Exception as e:
+            failed = True
+            LOG.error("[MUSIC] Failed to play %s: %s", file_path, e)
+        finally:
+            with self.music_lock:
+                reason = "error" if failed else "stopped" if music.cancelled.is_set() else "finished"
+                music.timing.mark("music_done", extra=f"reason={reason}")
+                self.music_playback = None
+                music.finished.set()
+            if not self.exiting:
+                self.set_state(BotStates.IDLE, "Ready")
+
+    def _play_music_stream(self, file_path, cancelled):
+        if cancelled.is_set():
+            return
+        with wave.open(file_path, "rb") as wav:
+            rate, channels = wav.getframerate(), wav.getnchannels()
+            if wav.getsampwidth() != 2:
+                raise ValueError("Music WAV must use 16-bit PCM")
+            audio = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").reshape(-1, channels)
+        if cancelled.is_set() or not len(audio):
+            return
+
+        settings = {"channels": channels, "dtype": "int16"}
+        try:
+            sd.check_output_settings(samplerate=rate, **settings)
+        except sd.PortAudioError:
+            try:
+                native_rate = int(sd.query_devices(kind="output")["default_samplerate"])
+            except sd.PortAudioError:
+                native_rate = 48000
+            frames = max(1, round(len(audio) * native_rate / rate))
+            audio = scipy.signal.resample(audio, frames, axis=0).clip(-32768, 32767).astype(np.int16)
+            rate = native_rate
+        if cancelled.is_set():
+            return
+
+        offset = 0
+
+        def fill(outdata, frames, _time, _status):
+            nonlocal offset
+            count = min(frames, len(audio) - offset)
+            outdata[:count] = audio[offset:offset + count]
+            offset += count
+            if count < frames:
+                outdata[count:].fill(0)
+            if offset == len(audio):
+                raise sd.CallbackStop  # Play the final buffer before going inactive.
+
+        stream = sd.OutputStream(samplerate=rate, latency="low", callback=fill, **settings)
+        try:
+            if not cancelled.is_set():
+                stream.start()
+                while stream.active:
+                    if cancelled.wait(0.02):
+                        stream.abort(ignore_errors=False)
+                        return
+                if offset < len(audio):
+                    raise RuntimeError("Music output stopped before the end of the WAV")
+        finally:
+            stream.close(ignore_errors=False)
+
+    def play_sound(self, file_path, *, thinking_timing=None):
         if not file_path or not os.path.exists(file_path): return
         try:
             with wave.open(file_path, 'rb') as wf:
@@ -1358,8 +1473,15 @@ class BotGUI:
                 num_samples = int(len(audio) * (native_rate / file_sr))
                 audio = scipy.signal.resample(audio, num_samples).astype(np.int16)
 
-            sd.play(audio, playback_rate)
-            sd.wait() 
+            if thinking_timing is None:
+                sd.play(audio, playback_rate)
+            else:
+                # Do not let a thinking clip still being prepared start on top of a song.
+                with self.thinking_audio_lock:
+                    if self.timing is not thinking_timing or not self.thinking_sound_active.is_set():
+                        return
+                    sd.play(audio, playback_rate)
+            sd.wait()
         except Exception as e:
             LOG.error("[AUDIO] Failed to play %s: %s", file_path, e)
 
