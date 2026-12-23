@@ -1097,7 +1097,7 @@ class BotGUI:
 
         try:
             self.mark("llm_start", extra=f"model={model_to_use} vision={bool(img_path)}")
-            stream = ollama.chat(model=model_to_use, messages=messages, stream=True, options=OLLAMA_OPTIONS)
+            stream = ollama.chat(model=model_to_use, messages=messages, stream=True, think=False, options=OLLAMA_OPTIONS)
             
             is_action_mode = False
             seen_thinking = False
@@ -1201,7 +1201,7 @@ class BotGUI:
                         self.thinking_sound_active.set()
                         
                         self.mark("llm_summary_start", extra=f"model={model_to_use}")
-                        final_resp = ollama.chat(model=model_to_use, messages=summary_prompt, stream=False, options=OLLAMA_OPTIONS)
+                        final_resp = ollama.chat(model=model_to_use, messages=summary_prompt, stream=False, think=False, options=OLLAMA_OPTIONS)
                         final_text = final_resp['message']['content']
                         self.mark("llm_summary_done")
                         
