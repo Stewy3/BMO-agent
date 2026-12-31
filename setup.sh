@@ -80,4 +80,33 @@ if [ ! -f "wakeword.onnx" ]; then
     curl -L -o wakeword.onnx https://github.com/dscripka/openWakeWord/raw/main/openwakeword/resources/models/hey_jarvis_v0.1.onnx
 fi
 
+# 8. Silero voice detector weights for the existing OpenWakeWord runtime.
+if ! python - <<'PY'
+from pathlib import Path
+from shutil import copyfileobj
+from tempfile import TemporaryDirectory
+from urllib.request import urlopen
+
+import numpy as np
+from openwakeword import VAD_MODELS
+from openwakeword.vad import VAD
+
+from speech_endpoint import SILERO_FRAME
+
+asset = VAD_MODELS["silero_vad"]
+model = Path(asset["model_path"])
+if not model.is_file():
+    print("Downloading OpenWakeWord's Silero voice detector...")
+    model.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=model.parent) as tempdir:
+        candidate = Path(tempdir) / model.name
+        with urlopen(asset["download_url"], timeout=30) as source, candidate.open("wb") as target:
+            copyfileobj(source, target)
+        VAD(model_path=str(candidate), n_threads=1).predict(np.zeros(SILERO_FRAME, dtype=np.int16))
+        candidate.replace(model)
+PY
+then
+    echo -e "${YELLOW}Silero setup did not complete; BMO can fall back to volume detection.${NC}"
+fi
+
 echo -e "${GREEN}✨ Setup Complete! Run 'source venv/bin/activate' then 'python agent.py'${NC}"
