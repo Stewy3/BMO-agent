@@ -1,5 +1,7 @@
 import re
 
+from skills.base_skill import ActionResult, BaseSkill
+
 
 ACTION_PATTERNS = {
 
@@ -31,18 +33,40 @@ DEFAULT_VALUES = {
     "capture_image": "environment"
 }
 
-def detect_fast_action(text):
+
+class _PatternSkill(BaseSkill):
+    action: str
+
+    def can_handle(self, text: str) -> bool:
+        return any(re.search(pattern, text) for pattern in ACTION_PATTERNS[self.action])
+
+    def execute(self, text: str) -> ActionResult:
+        return {"action": self.action, "value": DEFAULT_VALUES[self.action]}
+
+
+class PlayMusicSkill(_PatternSkill):
+    action = "play_music"
+
+
+class GetTimeSkill(_PatternSkill):
+    action = "get_time"
+
+
+class CaptureImageSkill(_PatternSkill):
+    action = "capture_image"
+
+
+# First match wins, even if a lower-priority phrase appears earlier in the text.
+SKILLS: tuple[BaseSkill, ...] = (
+    PlayMusicSkill(),
+    GetTimeSkill(),
+    CaptureImageSkill(),
+)
+
+
+def detect_fast_action(text: str) -> ActionResult | None:
     text = text.lower().strip()
-
-    for action, patterns in ACTION_PATTERNS.items():
-
-        for pattern in patterns:
-
-            if re.search(pattern, text):
-
-                return {
-                    "action": action,
-                    "value": DEFAULT_VALUES.get(action)
-                }
-
+    for skill in SKILLS:
+        if skill.can_handle(text):
+            return skill.execute(text)
     return None

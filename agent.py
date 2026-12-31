@@ -64,6 +64,8 @@ import ollama
 # --- WEB SEARCH (Using your working import) ---
 from duckduckgo_search import DDGS 
 
+from core.state import BotStates, StateManager
+
 # --- Fast Actions to save Ollama time ---
 from fast_actions import detect_fast_action
 from speech_endpoint import WakeSpeechDetector, load_silero
@@ -221,16 +223,6 @@ def choose_input_samplerate(device, preferred=None):
 
     return int(candidates[0]) if candidates else 44100
 
-class BotStates:
-    IDLE = "idle"             
-    LISTENING = "listening"   
-    THINKING = "thinking"     
-    SPEAKING = "speaking"     
-    SINGING = "singing"     
-    ERROR = "error"           
-    CAPTURING = "capturing" 
-    WARMUP = "warmup"       
-
 # --- SYSTEM PROMPT ---
 BASE_SYSTEM_PROMPT = """You are a helpful robot assistant running on a Raspberry Pi.
 Personality: Cute, helpful, robot.
@@ -290,7 +282,7 @@ class BotGUI:
         master.bind('<space>', self.handle_speaking_interrupt)
         
         # State
-        self.current_state = BotStates.WARMUP
+        self.state_manager = StateManager()
         self.current_volume = 0 
         self.animations = {}
         self.current_frame_index = 0
@@ -494,18 +486,19 @@ class BotGUI:
                     self.animations[state].append(ImageTk.PhotoImage(blank))
 
     def update_animation(self):
-        frames = self.animations.get(self.current_state, []) or self.animations.get(BotStates.IDLE, [])
+        state = self.current_state
+        frames = self.animations.get(state, []) or self.animations.get(BotStates.IDLE, [])
         if not frames:
             self.master.after(500, self.update_animation)
             return
 
-        if self.current_state == BotStates.SPEAKING:
+        if state == BotStates.SPEAKING:
             speed = 50
             if len(frames) > 1:
                 self.current_frame_index = random.randint(1, len(frames) - 1)
             else:
                 self.current_frame_index = 0 
-        elif self.current_state == BotStates.SINGING:
+        elif state == BotStates.SINGING:
             speed = 100
             self.current_frame_index = (self.current_frame_index + 1) % len(frames)
         else:
@@ -533,15 +526,19 @@ class BotGUI:
             self.tts_queue.append((text, timing))
             timing.mark("tts_queued")
 
+    @property
+    def current_state(self) -> str:
+        return self.state_manager.current_state
+
     def set_state(self, state, msg="", cam_path=None, *, music=None):
         timing = self.timing
 
         def _update():
             if self.exiting or (music is not None and self.music_playback is not music):
                 return
-            changed = self.current_state != state or (msg and msg != self.status_var.get())
-            if self.current_state != state:
-                self.current_state = state
+            state_changed = self.state_manager.set_state(state)
+            changed = state_changed or (msg and msg != self.status_var.get())
+            if state_changed:
                 self.current_frame_index = 0
             if msg: self.status_var.set(msg)
             if changed: timing.mark(f"state={state}", extra=msg)
