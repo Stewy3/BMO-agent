@@ -11,13 +11,14 @@ import numpy as np
 import sounddevice as sd
 
 from agent import BotGUI, BotStates, TimingTrace
+from core.state import StateManager
 
 
 class MusicPlaybackTests(unittest.TestCase):
     def setUp(self):
         self.bot = bot = BotGUI.__new__(BotGUI)
         bot.exiting = False
-        bot.current_state = BotStates.IDLE
+        bot.state_manager = StateManager(BotStates.IDLE)
         bot.idle_timing = TimingTrace(0)
         bot.turn_timing = TimingTrace(1)
         bot.music_lock = threading.Lock()
@@ -210,7 +211,7 @@ class MusicPlaybackTests(unittest.TestCase):
 
     def test_space_still_interrupts_tts(self):
         bot = self.bot
-        bot.current_state = BotStates.SPEAKING
+        bot.state_manager.set_state(BotStates.SPEAKING)
         bot.tts_queue.append(("Hi!", bot.timing))
         bot.current_audio_process = Mock()
 

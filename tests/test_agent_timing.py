@@ -7,7 +7,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 
-from agent import BotGUI, BotStates, TimingTrace
+from agent import BotGUI, BotStates, TimingTrace, VISION_MODEL
+from core.state import StateManager
 
 
 class TimingTests(unittest.TestCase):
@@ -16,7 +17,7 @@ class TimingTests(unittest.TestCase):
         bot.turn_id = 0
         bot.turn_timing = None
         bot.idle_timing = TimingTrace(0)
-        bot.current_state = BotStates.THINKING
+        bot.state_manager = StateManager(BotStates.THINKING)
         bot.session_memory = []
         bot.permanent_memory = []
         bot.interrupted = threading.Event()
@@ -81,6 +82,26 @@ class TimingTests(unittest.TestCase):
         ])
         self.assertIs(bot.tts_queue[0][1], bot.turn_timing)
         chat.assert_not_called()
+
+    @patch("agent.threading.Thread")
+    @patch("agent.ollama.chat")
+    def test_camera_fast_action_routes_once_before_vision(self, chat, _thread):
+        bot = self.make_bot()
+        bot.capture_image = Mock(return_value="photo.jpg")
+        chat.return_value = iter([{"message": {"content": "A desk!"}}])
+        with self.assertLogs("bmo") as logs:
+            bot.begin_turn("WAKE", 10)
+            bot.chat_and_respond("What do you see?")
+        self.assertEqual(self.markers(logs)[:5], [
+            "trigger", "fast_action", "action_start", "action_done", "llm_start",
+        ])
+        bot.capture_image.assert_called_once_with()
+        chat.assert_called_once()
+        self.assertEqual(chat.call_args.kwargs["model"], VISION_MODEL)
+        self.assertEqual(chat.call_args.kwargs["messages"], [
+            {"role": "user", "content": "What do you see?", "images": ["photo.jpg"]},
+        ])
+        self.assertEqual([text for text, _ in bot.tts_queue], ["A desk!"])
 
     @patch("agent.threading.Thread")
     @patch("agent.ollama.chat")
