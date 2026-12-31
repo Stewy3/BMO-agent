@@ -6,7 +6,7 @@ BMO-Agent Software Design Document (DESIGN.md)
 1\. Context & Scope
 
 * **Project:** Stewy3/BMO-agent (forked from brenpoly/be-more-agent)  
-* **Goal:** Transform a baseline offline voice assistant into an expressive, interactive desktop companion modeled after *BMO* (Adventure Time), adding conversational depth, lip-synced/dynamic face animations, Spotify playback, on-screen mini-games, and smart home control—without rewriting the working audio/LLM core.  
+* **Goal:** Transform a baseline offline voice assistant into an expressive, interactive desktop companion modeled after the character *BMO* from the cartoon "Adventure Time", adding conversational depth, lip-synced/dynamic face animations, Spotify playback, on-screen mini-games, and smart home control—without rewriting the working audio/LLM core.  
 * **Non-Goals:**  
   * Replacing Ollama, Whisper.cpp, Piper TTS, or OpenWakeWord with cloud APIs.  
   * Rewriting the entire codebase into a heavy web framework (e.g., Electron/React) that degrades Pi 5 responsiveness.
@@ -53,7 +53,7 @@ BMO-agent/
 ├── chat_memory.json          # Rolling conversation history & user context
 ├── wakeword.onnx             # OpenWakeWord model
 ├── core/                     # [NEW] Shared infrastructure
-│   ├── state.py              # Thread-safe StateManager (IDLE, LISTENING, THINKING, SPEAKING, GAME)
+│   ├── state.py              # Thread-safe StateManager (IDLE, LISTENING, THINKING, SPEAKING, SINGING, GAMING)
 │   └── audio_bus.py          # Audio playback wrapper emitting real-time RMS amplitude for lip-sync
 ├── ui/                       # [NEW] Rendering & interactive screen modes
 │   ├── face_engine.py        # Smooth procedural/layered face renderer + lip-sync mouth shapes
