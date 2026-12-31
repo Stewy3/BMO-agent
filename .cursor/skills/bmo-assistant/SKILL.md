@@ -4,15 +4,18 @@ description: >-
   Project context for Be More Agent (BMO), a localized Adventure Time BMO
   desktop assistant on a Raspberry Pi used as an on-device AI systems research
   project. Use when developing, debugging, or reviewing features for this
-  agent, including agent.py, fast actions, Ollama, Whisper, Piper, wake word,
-  faces, sounds, memory, config.json, or the Raspberry Pi runtime.
+  agent, including agent.py, StateManager, BaseSkill plugins, fast actions,
+  Ollama, Whisper, Piper, wake word, faces, sounds, memory, config.json,
+  or the Raspberry Pi runtime.
 ---
 
 # BMO assistant
 
 BMO is a local, on-device desktop assistant. The character is BMO from Adventure Time (pronounced "beemo"): a small robot friend on the desk. The codebase is a research system for localized AI, not a cloud chatbot.
 
-Read [architecture.md](architecture.md) before changing the conversation loop, audio path, tools, or GUI.
+Read [Design.md](../../../Design.md) in full before editing, then [architecture.md](architecture.md) for the running implementation. The design includes future modules. Work only on the requested milestone and files; never rewrite `agent.py` wholesale.
+
+Milestone 1 (state management and the skill registry) is merged into `main` and tested on the Pi. There is no wake-word-free follow-up window yet. Plain chat already queues speech during Ollama streaming; inspect that path before changing TTS.
 
 ## Research intent
 
@@ -29,7 +32,7 @@ Edit this section when the research question changes.
 | --- | --- |
 | Machine | Raspberry Pi 5 Model B Rev 1.1, 8 GB, `aarch64`, host `raspberrypi` |
 | Tree | `/home/cmoney/be-more-agent` |
-| Live branch | `bmo_config` (pushed). GitHub default branch is `main`. |
+| Branch | `main` is the integration branch. Check `git status -sb` for the actual Pi checkout. |
 | Remote | https://github.com/Stewy3/BMO-agent (fork of https://github.com/brenpoly/be-more-agent) |
 | Run | `./start_agent.sh` or `source venv/bin/activate && python agent.py` |
 | Brain | Ollama on localhost. Warmup calls `ollama.generate` for the text model. |
@@ -37,26 +40,21 @@ Edit this section when the research question changes.
 | Speech in | `whisper.cpp/build/bin/whisper-cli` with `whisper.cpp/models/ggml-base.en.bin` |
 | Speech out | `./piper/piper` and `config.json` `voice_model` (`piper/bmo.onnx`, 22050 Hz) |
 
-`main` has the BMO code (music, singing faces, fast actions, wake-word ONNX load, voice clips). `bmo_config` only changes `config.json`: text model `qwen3:1.7b`, voice `piper/bmo.onnx`, camera rotation `180`, and the BMO personality strings. `origin/fix/setup-and-agent-bugs` is unmerged.
-
 Runtime that is installed on the Pi and not in git: `venv/`, `piper/` (binary and voice weights), `whisper.cpp/`, `voices/`, `memory.json`, `input.wav`, and `agent.py` backups. Do not commit those.
 
 `be-more-agent.desktop` still points at `/home/pi/be-more-agent`. The live tree is `/home/cmoney/be-more-agent`.
 
 ## Feature rules
 
-1. Change the smallest surface that implements the feature. `agent.py` is the loop. `fast_actions.py` is the regex bypass. `config.json` is hardware and personality. Faces and sounds are assets.
-2. A new tool needs all of these, or it will only work on one path:
-   - a regex in `fast_actions.py` when the phrase is unambiguous
-   - an entry in `VALID_TOOLS` and a branch in `execute_action_and_get_result`
-   - an example in `BASE_SYSTEM_PROMPT` so the model can emit the JSON
-   - a spoken result, or an explicit `ACTION_COMPLETE_NO_TTS` / `IMAGE_CAPTURE_TRIGGERED` return
-3. GUI updates go through `master.after`. The Tk main thread owns the window. `safe_main_execution` runs on a daemon thread.
-4. A new face state needs a `BotStates` value, a `faces/<state>/` PNG sequence, and a line in `load_animations`. The canvas is 800×480, fullscreen.
+1. Keep `agent.py` responsible for turn orchestration and side effects. Tk owns widgets on the main thread; `safe_main_execution` runs on a daemon thread. Keep transcription, inference and playback off the UI thread.
+2. `core/state.py` owns `BotStates` and `StateManager`. Read `BotGUI.current_state`; request transitions through `BotGUI.set_state(...)`. Never assign `current_state` or bypass the Tk callback by writing to the manager from a worker.
+3. `fast_actions.py` checks `SKILLS` in order before text inference. Implement `BaseSkill` from `skills/base_skill.py` and register an instance for deterministic intents. Return an `ActionResult` request, not spoken text or a hardware side effect. See [Adding a tool](architecture.md#adding-a-tool) for the shared executor and model path.
+4. A new face state needs a `BotStates` constant in `core/state.py`, a `faces/<state>/` PNG sequence, and an entry in `BotGUI.load_animations`. The canvas is 800×480, fullscreen.
 5. Sounds are random `.wav` picks from `sounds/<category>/`. Music uses `sounds/music_sounds/` and the `singing` state.
 6. Keep the Pi audio safeguards: `sd.stop()` before opening a new input stream, overflow treated as fatal so the listen loop falls back, nearest-neighbor resample for wake word, and the silence gate before OpenWakeWord `predict`.
 7. `config.json` key `system_prompt` is not read. The live prompt is `BASE_SYSTEM_PROMPT` in `agent.py` plus `system_prompt_extras`. Saved `memory.json` freezes the old system message until memory is reset. If you change personality, update the live prompt path and say that memory must be reset.
-8. Leave `PIPER_RATE` at 22050 unless the voice JSON `audio.sample_rate` changes. `inference.length_scale` on `piper/bmo.onnx` is `1`.
+8. Treat ALSA rate detection, microphone resampling and Piper playback as frozen unless explicitly in scope. `PIPER_RATE` is 22050 Hz for `piper/bmo.onnx`.
+9. Give new config keys safe defaults. Keep credentials out of `config.json` and Git.
 
 ## Personality and legal
 
@@ -66,6 +64,7 @@ This is a non-commercial fan project. Code is MIT. Do not add Adventure Time vid
 
 ## When you finish a change
 
+- For code changes, run `./venv/bin/python -B -m unittest discover -s tests -v` from the repo root. Check `tests/test_state_manager.py` for state and Tk timing, `tests/test_fast_actions.py` for registry behavior, and `tests/test_agent_timing.py` for turn integration.
 - Say which path you touched: fast action, model tool JSON, GUI state, audio, or config.
 - Say how to try it on the Pi (wake word or Enter for push-to-talk, Space to interrupt).
 - Call out anything you could not run here (microphone, camera, speaker, Ollama model missing).
