@@ -88,7 +88,7 @@ Feature 2: Dynamic, Audio-Synced Face Animations
 * **Design:**  
   * **Audio Amplitude Envelope:** Modify audio playback (core/audio\_bus.py) to compute real-time RMS volume chunks as Piper audio plays, writing the normalized amplitude (0.0 to 1.0) to StateManager.  
   * **Layered Face Rendering (ui/face\_engine.py):** Separate the face into independent layers on a canvas: background color, eyes (randomized natural blinking, directional glances, squints), eyebrows, and mouth (mapping RMS amplitude thresholds to 4–5 viseme/mouth shapes: closed, slight open, wide open, smile).  
-  * **Fallback:** Keep faces/ PNG sequences available if procedural mode is disabled in config.json.  
+  * **Fallback:** Keep faces/ PNG sequences available if procedural mode is disabled in config.json. Static PNG sequences are needed for singing since the RMS cannot be read for songs played using Spotify.
 * **Files Touched:** core/state.py, core/audio\_bus.py, ui/face\_engine.py, agent.py.
 
 Feature 3: Spotify API Connectivity
