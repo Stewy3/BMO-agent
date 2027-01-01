@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, call, patch
 
 from agent import BotGUI
-from core.state import BotStates, StateManager
+from core.state import BotStates, FaceExpressions, StateManager
 
 
 class StateManagerTests(unittest.TestCase):
@@ -25,6 +25,57 @@ class StateManagerTests(unittest.TestCase):
                 self.assertTrue(manager.set_state(state))
                 self.assertEqual(manager.current_state, name)
                 self.assertFalse(manager.set_state(state))
+
+    def test_face_inputs_are_independent_of_operational_state(self):
+        manager = StateManager()
+        self.assertEqual(manager.face_snapshot(), (BotStates.WARMUP, FaceExpressions.AUTO, 0.0))
+        manager.set_expression(FaceExpressions.EXCITED)
+        manager.set_mouth_openness(0.42)
+        self.assertEqual(manager.current_state, BotStates.WARMUP)
+        manager.set_state(BotStates.LISTENING)
+        self.assertEqual(manager.face_snapshot(), (BotStates.LISTENING, "excited", 0.42))
+        self.assertEqual(StateManager().mouth_openness, 0.0)
+
+    def test_clamp_mouth_openness_and_reject_invalid_values(self):
+        manager = StateManager()
+        for raw, expected in ((-2, 0.0), (0.56, 0.56), (1, 1.0), (2.1, 1.0),
+                              (float("nan"), 0.0), (float("inf"), 0.0),
+                              (-float("inf"), 0.0), (None, 0.0), ("bad", 0.0)):
+            with self.subTest(raw=raw):
+                manager.set_mouth_openness(raw)
+                self.assertIsInstance(manager.mouth_openness, float)
+                self.assertEqual(manager.mouth_openness, expected)
+
+    def test_unknown_expression_reverts_to_auto(self):
+        manager = StateManager()
+        for expression in FaceExpressions.VALID:
+            manager.set_expression(expression)
+            self.assertEqual(manager.expression, expression)
+        for invalid in ("nonsense", "", None, []):
+            manager.set_expression(invalid)
+            self.assertEqual(manager.expression, FaceExpressions.AUTO)
+
+    def test_face_snapshots_during_concurrent_updates(self):
+        manager = StateManager(BotStates.IDLE)
+        start = threading.Barrier(4, timeout=5)
+
+        def exercise(index):
+            start.wait()
+            for n in range(500):
+                if index == 0:
+                    manager.set_state((BotStates.IDLE, BotStates.SPEAKING)[n % 2])
+                elif index == 1:
+                    manager.set_expression(FaceExpressions.VALID[n % len(FaceExpressions.VALID)])
+                elif index == 2:
+                    manager.set_mouth_openness((n % 15 - 2) / 10)
+                else:
+                    state, expression, opening = manager.face_snapshot()
+                    self.assertIn(state, (BotStates.IDLE, BotStates.SPEAKING))
+                    self.assertIn(expression, FaceExpressions.VALID)
+                    self.assertTrue(0 <= opening <= 1)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(exercise, range(4)))
 
     def test_concurrent_writers_report_one_change_per_transition(self):
         manager = StateManager(BotStates.IDLE)
@@ -47,6 +98,7 @@ class GUIStateTests(unittest.TestCase):
     def setUp(self):
         self.bot = bot = BotGUI.__new__(BotGUI)
         bot.state_manager = StateManager(BotStates.IDLE)
+        bot.face_engine = None
         bot.current_frame_index = 3
         bot.exiting = False
         bot.turn_timing = Mock()

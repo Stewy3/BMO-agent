@@ -1,0 +1,275 @@
+import json
+import random
+import threading
+import unittest
+from unittest.mock import Mock, mock_open, patch
+
+from agent import BotGUI, CURRENT_CONFIG, load_config
+from core.state import BotStates, StateManager
+from ui.face_engine import FaceAnimator, FaceEngine, FacePose
+
+
+class AnimatorTests(unittest.TestCase):
+    def setUp(self):
+        self.animator = FaceAnimator(random.Random(17))
+
+    def advance(self, dt, state=BotStates.IDLE, **kwargs):
+        return self.animator.update(dt, state, "auto", 0, **kwargs)
+
+    def test_auto_expressions_and_explicit_override(self):
+        sleepy = self.advance(0.5, BotStates.WARMUP)
+        idle = self.advance(0.5)
+        listening = self.advance(0.5, BotStates.LISTENING)
+        follow_up = self.advance(0.5, BotStates.FOLLOW_UP)
+        self.assertLess(sleepy.eye_scale_y, idle.eye_scale_y)
+        for pose in (listening, follow_up):
+            self.assertGreater(pose.eye_scale_y, idle.eye_scale_y)
+            self.assertGreater(pose.lean_scale, idle.lean_scale)
+        thinking = self.advance(0.5, BotStates.THINKING)
+        self.assertGreater(thinking.gaze_x, 0)
+        self.assertLess(thinking.gaze_y, 0)
+        self.assertAlmostEqual(thinking.mouth_openness, 0.28, places=2)
+        self.assertLess(self.advance(0.5, BotStates.ERROR).smile_amount, 0)
+        excited = self.animator.update(0.5, BotStates.IDLE, "excited", 0)
+        self.assertGreater(excited.cheek_intensity, 0.9)
+        self.assertGreater(excited.mouth_openness, 0.6)
+        self.assertLess(self.advance(0.5, BotStates.IDLE).cheek_intensity, 0.05)
+
+    def test_blink_closes_holds_and_reopens_on_random_schedule(self):
+        first = self.animator.blink_start
+        self.assertTrue(3 <= first <= 6)
+        self.assertEqual(self.advance(first - 0.01).blink_amount, 0)
+        self.assertTrue(0 < self.advance(0.04).blink_amount < 1)
+        self.assertEqual(self.advance(0.05).blink_amount, 1)
+        self.assertTrue(0 < self.advance(0.07).blink_amount < 1)
+        self.assertEqual(self.advance(0.06).blink_amount, 0)
+        self.assertTrue(3 <= self.animator.blink_start - first <= 6)
+
+    def test_idle_breathing_and_glances_are_bounded(self):
+        poses = [self.advance(1/30) for _ in range(600)]
+        self.assertTrue(any(abs(p.gaze_x) > 5 for p in poses))
+        self.assertTrue(all(abs(p.gaze_x) <= 20 and abs(p.gaze_y) <= 8 for p in poses))
+        self.assertTrue(all(abs(p.bob_offset) <= 3 for p in poses))
+        self.assertGreater(max(p.bob_offset for p in poses), 2)
+        self.assertLess(min(p.bob_offset for p in poses), -2)
+
+    def test_transitions_smoothly_converge_independent_of_frame_rate(self):
+        def transition(fps):
+            anim = FaceAnimator(random.Random(3))
+            anim.update(1, BotStates.IDLE, "auto", 0)
+            poses = [anim.update(1/fps, BotStates.THINKING, "auto", 0.9)
+                     for _ in range(fps // 3)]
+            self.assertTrue(0 < poses[0].gaze_x < poses[-1].gaze_x < 19)
+            self.assertTrue(0 < poses[0].mouth_openness < poses[-1].mouth_openness <= 0.9)
+            return poses[-1]
+
+        slow, medium, fast = transition(30), transition(45), transition(60)
+        for key in ("gaze_x", "eye_scale_y", "mouth_openness", "bob_offset"):
+            self.assertAlmostEqual(getattr(slow, key), getattr(medium, key))
+            self.assertAlmostEqual(getattr(medium, key), getattr(fast, key))
+
+    def test_cadence_is_local_to_active_speech_and_releases_quickly(self):
+        self.assertEqual(self.advance(1, BotStates.SPEAKING).mouth_openness, 0)
+        openings = [self.advance(1/30, BotStates.SPEAKING, simulate_speech=True).mouth_openness
+                    for _ in range(120)]
+        cycles = sum(a < 0.4 <= b for a, b in zip(openings, openings[1:]))
+        self.assertTrue(12 <= cycles <= 20)
+        self.assertGreater(max(openings), 0.8)
+        self.assertLess(min(openings), 0.1)
+        self.assertLess(self.advance(0.15, BotStates.SPEAKING).mouth_openness, 0.01)
+        self.assertLess(self.advance(0.15, simulate_speech=True).mouth_openness, 0.01)
+
+
+class CanvasStub:
+    """Track Tk commands without requiring a graphical session."""
+
+    def __init__(self):
+        self.items = {}
+        self.draws = 0
+
+    def configure(self, **options):
+        self.options = options
+
+    def create_oval(self, *points, **options):
+        item = len(self.items) + 1
+        self.items[item] = dict(options, coords=points, state="normal")
+        return item
+
+    create_line = create_polygon = create_oval
+
+    def itemconfigure(self, item, **options):
+        self.draws += 1
+        self.items[item].update(options)
+
+    def coords(self, item, *points):
+        self.draws += 1
+        self.items[item]["coords"] = points
+
+
+class RendererTests(unittest.TestCase):
+    def setUp(self):
+        self.canvas = CanvasStub()
+        self.face = FaceEngine(self.canvas)
+
+    def test_items_are_reused_and_identical_pose_does_not_redraw(self):
+        initial = set(self.canvas.items)
+        self.face.reset()
+        calls = self.canvas.draws
+        self.face.render(FacePose())
+        self.assertEqual(self.canvas.draws, calls)
+        anim = FaceAnimator(random.Random(7))
+        for i in range(300):
+            self.face.render(anim.update(1/30, BotStates.SPEAKING, "happy", 0,
+                                         simulate_speech=True, hud_visible=i > 150))
+        self.assertEqual(set(self.canvas.items), initial)
+        self.assertEqual(self.canvas.options["bg"], "#98D8C8")
+        self.assertEqual(self.canvas.items[self.face.mouth]["fill"], "#14261E")
+
+    def test_mouth_profiles_and_accents(self):
+        widths = []
+        for opening in (0, 0.28, 0.60, 1):
+            self.face.render(FacePose(mouth_openness=opening))
+            x = self.canvas.items[self.face.mouth]["coords"][::2]
+            widths.append(max(x) - min(x))
+            for item, threshold in ((self.face.tongue, 0.52), (self.face.teeth, 0.72)):
+                self.assertEqual(self.canvas.items[item]["state"],
+                                 "normal" if opening > threshold else "hidden")
+        closed, small, medium, wide = widths
+        self.assertLess(small, closed)
+        self.assertTrue(small < medium < wide)
+
+    def test_blink_cheeks_error_and_hud_clearance(self):
+        items = self.canvas.items
+        self.face.render(FacePose())
+        smile = items[self.face.mouth]["coords"]
+        self.face.render(FacePose(smile_amount=-1, blink_amount=1))
+        self.assertNotEqual(items[self.face.mouth]["coords"], smile)
+        self.assertTrue(all(items[g]["state"] == "hidden" for g in self.face.glints))
+        self.face.render(FacePose(hud_fraction=1, mouth_openness=1, cheek_intensity=1))
+        self.assertTrue(all(items[g]["state"] == "normal" for g in self.face.glints))
+        self.assertTrue(all(items[c]["fill"] == "#F28B9C" for c in self.face.cheeks))
+        self.assertLess(max(items[self.face.mouth]["coords"][1::2]), 240)
+
+
+class FaceIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.bot = bot = BotGUI.__new__(BotGUI)
+        bot.master = Mock()
+        bot.exiting = False
+        bot.state_manager = StateManager(BotStates.IDLE)
+        bot.background_label = Mock()
+        bot.tts_active = threading.Event()
+        bot.interrupted = threading.Event()
+        bot.animations = {"idle": ["idle.png"], "singing": ["a.png", "b.png"]}
+        bot.current_frame_index = 0
+        self.enterContext(patch.dict(CURRENT_CONFIG, procedural_face=True))
+        self.canvas = self.enterContext(patch("agent.tk.Canvas"))
+        self.engine = self.enterContext(patch("ui.face_engine.FaceEngine"))
+
+    @patch("agent.os.path.exists", return_value=True)
+    def test_config_defaults_to_true_and_honors_only_booleans(self, exists):
+        for config, expected in (({}, True), ({"procedural_face": True}, True),
+                                 ({"procedural_face": False}, False),
+                                 ({"procedural_face": "false"}, True),
+                                 ({"procedural_face": None}, True)):
+            with patch("builtins.open", mock_open(read_data=json.dumps(config))):
+                self.assertIs(load_config()["procedural_face"], expected)
+
+    def test_canvas_below_hud_and_one_callback_per_tick(self):
+        bot = self.bot
+        bot._init_face_engine()
+        self.canvas.assert_called_once_with(bot.background_label, takefocus=False)
+        self.canvas.return_value.bind.assert_called_once_with("<Button-1>", bot.toggle_hud_visibility)
+        bot.state_manager.set_state(BotStates.SPEAKING)
+        bot.tts_active.set()
+        bot.face_animator = Mock()
+        with patch("agent.time.perf_counter", side_effect=[1.0, 1.003]):
+            bot.update_animation()
+        # 60 FPS leaves about 14 ms after a 3 ms render.
+        bot.master.after.assert_called_once_with(14, bot.update_animation)
+        self.assertTrue(bot.face_animator.update.call_args.kwargs["simulate_speech"])
+        bot.interrupted.set()
+        bot.update_animation()
+        self.assertFalse(bot.face_animator.update.call_args.kwargs["simulate_speech"])
+        self.assertEqual(bot.master.after.call_count, 2)
+        bot.exiting = True
+        bot.update_animation()
+        self.assertEqual(bot.master.after.call_count, 2)
+        self.assertEqual(bot.state_manager.mouth_openness, 0)
+
+    def test_frame_timer_carries_rounding_and_skips_missed_frames(self):
+        bot = self.bot
+        bot._init_face_engine()
+        with patch("agent.time.perf_counter", side_effect=[
+            1.0, 1.0, 1.017, 1.017, 1.033, 1.033, 1.250, 1.250,
+        ]):
+            for _ in range(4):
+                bot.update_animation()
+        delays = [c.args[0] for c in bot.master.after.call_args_list]
+        self.assertEqual(delays, [17, 16, 17, 17])
+
+    def test_tap_repositions_face_and_preserves_controls_and_snapshot(self):
+        bot = self.bot
+        bot._init_face_engine()
+        bot.response_text = Mock()
+        bot.response_text.winfo_ismapped.side_effect = [False, True]
+        bot.status_label = Mock()
+        bot.exit_button = Mock()
+        bot.stop_music_button = Mock()
+        bot.state_manager.set_expression("happy")
+        bot.state_manager.set_mouth_openness(0.75)
+        bot.face_animator = Mock()
+        tap = self.canvas.return_value.bind.call_args.args[1]
+        tap()
+        bot.update_animation()
+        args, options = bot.face_animator.update.call_args
+        self.assertEqual(args[1:], (BotStates.IDLE, "happy", 0.75))
+        self.assertTrue(options["hud_visible"])
+        tap()
+        bot.update_animation()
+        self.assertFalse(bot.face_animator.update.call_args.kwargs["hud_visible"])
+        for widget in (bot.response_text, bot.status_label, bot.exit_button):
+            widget.place.assert_called_once()
+            widget.place_forget.assert_called_once()
+        self.assertFalse(bot.stop_music_button.mock_calls)
+
+    def test_singing_uses_png_then_restores_the_same_canvas(self):
+        bot = self.bot
+        bot._init_face_engine()
+        bot.update_animation()
+        bot.state_manager.set_state(BotStates.SINGING)
+        bot.update_animation()
+        self.canvas.return_value.place_forget.assert_called_once()
+        bot.background_label.config.assert_called_once_with(image="b.png")
+        bot.master.after.assert_called_with(100, bot.update_animation)
+        bot.state_manager.set_state(BotStates.IDLE)
+        bot.update_animation()
+        self.assertEqual(self.canvas.return_value.place.call_count, 2)
+        self.assertEqual(self.engine.return_value.render.call_count, 2)
+        self.assertEqual(self.canvas.call_count, 1)
+
+    def test_disabled_mode_never_builds_canvas(self):
+        CURRENT_CONFIG["procedural_face"] = False
+        self.bot._init_face_engine()
+        self.bot.update_animation()
+        self.canvas.assert_not_called()
+        self.bot.background_label.config.assert_called_once_with(image="idle.png")
+        self.bot.master.after.assert_called_once_with(500, self.bot.update_animation)
+
+    def test_initialization_failure_uses_png(self):
+        self.engine.side_effect = RuntimeError("no renderer")
+        with self.assertLogs("bmo", "ERROR"):
+            self.bot._init_face_engine()
+        self.bot.update_animation()
+        self.canvas.return_value.destroy.assert_called_once()
+        self.bot.background_label.config.assert_called_once_with(image="idle.png")
+
+    def test_render_failure_disables_canvas_once(self):
+        self.bot._init_face_engine()
+        self.engine.return_value.render.side_effect = RuntimeError("draw failed")
+        with self.assertLogs("bmo", "ERROR"):
+            self.bot.update_animation()
+        self.bot.update_animation()
+        self.canvas.return_value.destroy.assert_called_once()
+        self.assertEqual(self.bot.background_label.config.call_count, 2)
+        self.assertEqual(self.bot.master.after.call_count, 2)

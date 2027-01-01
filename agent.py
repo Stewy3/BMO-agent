@@ -137,6 +137,7 @@ DEFAULT_CONFIG = {
     "voice_model": "piper/en_GB-semaine-medium.onnx",
     "chat_memory": True,
     "camera_rotation": 0,
+    "procedural_face": True,
     "follow_up_timeout_sec": 6.0,
     "system_prompt": (
         "You are BMO (pronounced Beemo), a warm, playful, curious little robot on your best "
@@ -170,6 +171,8 @@ def load_config():
                 config.update(user_config)
         except Exception as e:
             LOG.warning("Config Error: %s. Using defaults.", e)
+    if not isinstance(config["procedural_face"], bool):
+        config["procedural_face"] = DEFAULT_CONFIG["procedural_face"]
     timeout = config["follow_up_timeout_sec"]
     if type(timeout) not in (int, float) or not 0 <= timeout <= 60:
         LOG.warning("Invalid follow_up_timeout_sec (expected 0–60 seconds); using default.")
@@ -398,6 +401,7 @@ class BotGUI:
     BG_WIDTH, BG_HEIGHT = 800, 480 
     OVERLAY_WIDTH, OVERLAY_HEIGHT = 400, 300 
     VOICE_DRAFT_TAG = "voice_draft"
+    FACE_FRAME_SEC = 1 / 60
 
     def __init__(self, master):
         self.master = master
@@ -480,6 +484,7 @@ class BotGUI:
         atexit.register(self.safe_exit)
 
         self.load_animations()
+        self._init_face_engine()
         self.update_animation() 
         
         threading.Thread(target=self.safe_main_execution, daemon=True).start()
@@ -548,6 +553,7 @@ class BotGUI:
         except tk.TclError: pass
 
     def set_hud_visible(self, visible):
+        self._hud_visible = visible
         if visible:
             self.response_text.place(relx=0.5, rely=0.82, anchor=tk.S)
             self.status_label.place(relx=0.5, rely=1.0, anchor=tk.S, relwidth=1)
@@ -621,8 +627,72 @@ class BotGUI:
                     self.animations[state].append(ImageTk.PhotoImage(blank))
         self.animations[BotStates.FOLLOW_UP] = self.animations[BotStates.LISTENING]
 
+    def _init_face_engine(self):
+        self.face_engine = None
+        self.face_canvas = None
+        self._last_face_frame = None
+        self._hud_visible = False
+        if not CURRENT_CONFIG["procedural_face"]:
+            return
+        try:
+            from ui.face_engine import FaceAnimator, FaceEngine
+
+            # A child of the background stays below all of the existing sibling
+            # overlays, even after switching back from a PNG singing sequence.
+            self.face_canvas = tk.Canvas(self.background_label, takefocus=False)
+            self.face_canvas.bind("<Button-1>", self.toggle_hud_visibility)
+            self.face_animator = FaceAnimator()
+            self.face_engine = FaceEngine(self.face_canvas, self.BG_WIDTH, self.BG_HEIGHT)
+        except Exception:
+            self._fallback_to_png()
+
+    def _fallback_to_png(self):
+        LOG.exception("[FACE] Procedural rendering failed; using PNGs for this session")
+        self.face_engine = None
+        if self.face_canvas is not None:
+            self.face_canvas.destroy()
+            self.face_canvas = None
+
+    def _render_face(self, state, expression, openness):
+        now = time.perf_counter()
+        first = self._last_face_frame is None
+        dt = self.FACE_FRAME_SEC if first else now - self._last_face_frame
+        self._last_face_frame = now
+        pose = self.face_animator.update(
+            dt, state, expression, openness,
+            simulate_speech=self.tts_active.is_set() and not self.interrupted.is_set(),
+            hud_visible=self._hud_visible,
+        )
+        self.face_engine.render(pose)
+        if first:
+            self.face_canvas.place(x=0, y=0, relwidth=1, relheight=1, bordermode="ignore")
+        # Tk timers use whole milliseconds. Carry rounding forward so 16.67 ms
+        # doesn't become 17 ms every frame, but skip missed frames after a stall.
+        if first or now >= self._next_face_frame + self.FACE_FRAME_SEC:
+            self._next_face_frame = now
+        self._next_face_frame += self.FACE_FRAME_SEC
+        remaining = self._next_face_frame - time.perf_counter()
+        return max(1, round(1000 * remaining))
+
     def update_animation(self):
-        state = self.current_state
+        if self.exiting:
+            return
+        state, expression, openness = self.state_manager.face_snapshot()
+        if self.face_engine is not None:
+            if state == BotStates.SINGING:
+                if self._last_face_frame is not None:
+                    self.face_canvas.place_forget()
+                    self._last_face_frame = None
+                    self.face_animator.reset()
+            else:
+                try:
+                    delay = self._render_face(state, expression, openness)
+                except Exception:
+                    self._fallback_to_png()
+                else:
+                    self.master.after(delay, self.update_animation)
+                    return
+
         frames = self.animations.get(state, []) or self.animations.get(BotStates.IDLE, [])
         if not frames:
             self.master.after(500, self.update_animation)
