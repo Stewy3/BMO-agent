@@ -27,6 +27,10 @@ The first six records document decisions retrospectively from
 Milestone 2.1 farewell refinement. Alternatives in these records are retrospective
 comparisons, not claims that each option was prototyped or benchmarked.
 
+### Milestone 3A — Procedural face rendering
+
+- [ADR-0007 — Render procedural expressions on a retained Tk Canvas](0007-procedural-face-rendering.md) · Accepted
+
 ## Recording a decision
 
 1. Copy the [template](template.md) for a significant choice about ownership, interfaces, data retention, hardware access or resource use. Routine fixes belong in tests and change history.
