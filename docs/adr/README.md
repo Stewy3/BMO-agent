@@ -31,6 +31,10 @@ comparisons, not claims that each option was prototyped or benchmarked.
 
 - [ADR-0007 — Render procedural expressions on a retained Tk Canvas](0007-procedural-face-rendering.md) · Accepted
 
+### Milestone 3B — RMS-driven lip-sync
+
+- [ADR-0008 — Estimate Piper playback timing without changing the audio path](0008-piper-playback-timing.md) · Accepted
+
 ## Recording a decision
 
 1. Copy the [template](template.md) for a significant choice about ownership, interfaces, data retention, hardware access or resource use. Routine fixes belong in tests and change history.
