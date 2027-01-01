@@ -26,7 +26,7 @@ class MusicPlaybackTests(unittest.TestCase):
         bot.thinking_audio_lock = threading.Lock()
         bot.thinking_sound_active = threading.Event()
         bot.interrupted = threading.Event()
-        bot.tts_queue_lock = threading.Lock()
+        bot.tts_condition = threading.Condition()
         bot.tts_queue = []
         bot.tts_active = threading.Event()
         bot.recording_active = threading.Event()

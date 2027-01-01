@@ -14,6 +14,7 @@ from core.state import StateManager
 class TimingTests(unittest.TestCase):
     def make_bot(self):
         bot = BotGUI.__new__(BotGUI)
+        bot.exiting = False
         bot.turn_id = 0
         bot.turn_timing = None
         bot.idle_timing = TimingTrace(0)
@@ -22,9 +23,10 @@ class TimingTests(unittest.TestCase):
         bot.permanent_memory = []
         bot.interrupted = threading.Event()
         bot.thinking_sound_active = threading.Event()
+        bot._run_thinking_sound_loop = Mock()
         bot.tts_active = threading.Event()
         bot.tts_queue = []
-        bot.tts_queue_lock = threading.Lock()
+        bot.tts_condition = threading.Condition()
         bot.current_audio_process = None
         bot.set_state = Mock()
         bot.append_to_text = Mock()
@@ -66,10 +68,9 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(self.markers(logs)[-2:], ["record_opened", "record_closed"])
         self.assertIn("stop=silence close_after_detection=", logs.output[-1])
 
-    @patch("agent.threading.Thread")
     @patch("agent.subprocess.run")
     @patch("agent.ollama.chat")
-    def test_whisper_to_fast_action_without_llm(self, chat, run, _thread):
+    def test_whisper_to_fast_action_without_llm(self, chat, run):
         bot = self.make_bot()
         bot.record_voice_ptt = Mock(return_value="input.wav")
         run.return_value = subprocess.CompletedProcess([], 0, stdout="[00:00] What time is it?\n")
@@ -83,9 +84,8 @@ class TimingTests(unittest.TestCase):
         self.assertIs(bot.tts_queue[0][1], bot.turn_timing)
         chat.assert_not_called()
 
-    @patch("agent.threading.Thread")
     @patch("agent.ollama.chat")
-    def test_camera_fast_action_routes_once_before_vision(self, chat, _thread):
+    def test_camera_fast_action_routes_once_before_vision(self, chat):
         bot = self.make_bot()
         bot.capture_image = Mock(return_value="photo.jpg")
         chat.return_value = iter([{"message": {"content": "A desk!"}}])
@@ -103,9 +103,8 @@ class TimingTests(unittest.TestCase):
         ])
         self.assertEqual([text for text, _ in bot.tts_queue], ["A desk!"])
 
-    @patch("agent.threading.Thread")
     @patch("agent.ollama.chat")
-    def test_stream_logs_first_content_once_and_queues_speech(self, chat, _thread):
+    def test_stream_logs_first_content_once_and_queues_speech(self, chat):
         chat.return_value = iter([
             {"message": {"content": "", "thinking": "Reasoning"}},
             {"message": {"content": "", "thinking": " continues"}},
@@ -118,13 +117,12 @@ class TimingTests(unittest.TestCase):
             bot.chat_and_respond("Hello")
         self.assertEqual(self.markers(logs), [
             "trigger", "llm_start", "llm_first_reasoning", "llm_first_content",
-            "tts_queued", "tts_queued", "llm_done",
+            "tts_first_sentence", "tts_queued", "tts_queued", "llm_done",
         ])
         self.assertEqual([text for text, _ in bot.tts_queue], ["Hi!", "Hello."])
 
-    @patch("agent.threading.Thread")
     @patch("agent.ollama.chat")
-    def test_model_action_summary_has_separate_markers(self, chat, _thread):
+    def test_model_action_summary_has_separate_markers(self, chat):
         chat.side_effect = [
             iter([{"message": {"content": '{"action": "get_time", "value": "now"}'}}]),
             {"message": {"content": "It is time for adventure!"}},
@@ -138,14 +136,9 @@ class TimingTests(unittest.TestCase):
             "action_done", "llm_summary_start", "llm_summary_done", "tts_queued",
         ])
 
-    @patch("agent.time.sleep")
     @patch("agent.sd")
     @patch("agent.subprocess.Popen")
-    def test_piper_markers_keep_original_turn_and_precede_first_write(self, popen, sd, sleep):
-        class WorkerIdle(Exception):
-            pass
-
-        sleep.side_effect = [None, WorkerIdle()]
+    def test_piper_markers_keep_original_turn_and_precede_first_write(self, popen, sd):
         process = popen.return_value
         process.stdin = io.BytesIO()
         process.stdout = io.BytesIO(b"\x01\x00" * 2048)
@@ -153,11 +146,12 @@ class TimingTests(unittest.TestCase):
         sd.RawOutputStream.return_value.__enter__.return_value = stream
         bot = self.make_bot()
 
-        with self.assertLogs("bmo") as logs, self.assertRaises(WorkerIdle):
+        with self.assertLogs("bmo") as logs:
             def on_write(data):
                 last_marker = logs.records[-1].getMessage()
                 self.assertIn("turn=1 tts_audio_submit", last_marker)
                 self.assertEqual(len(data), 4096)
+                bot.exiting = True
 
             stream.write.side_effect = on_write
             bot.begin_turn("PTT", 10)
