@@ -30,6 +30,7 @@ import sys
 import select
 import logging
 import math
+import statistics
 import atexit
 import datetime
 import warnings
@@ -39,6 +40,7 @@ from contextlib import ExitStack
 from queue import Empty, SimpleQueue
 
 LOG = logging.getLogger("bmo")
+BMO_DEBUG = os.getenv("BMO_DEBUG") == "1"
 
 if __name__ == "__main__":
     handler = logging.StreamHandler(sys.stdout)
@@ -48,7 +50,7 @@ if __name__ == "__main__":
     formatter.converter = time.gmtime
     handler.setFormatter(formatter)
     LOG.addHandler(handler)
-    LOG.setLevel(logging.DEBUG if os.getenv("BMO_DEBUG") == "1" else logging.INFO)
+    LOG.setLevel(logging.DEBUG if BMO_DEBUG else logging.INFO)
     LOG.propagate = False
 
 # Suppress harmless library warnings
@@ -67,6 +69,7 @@ import ollama
 # --- WEB SEARCH (Using your working import) ---
 from duckduckgo_search import DDGS 
 
+from core.audio_bus import DEFAULT_VISUAL_LEAD_MS, LipSyncStats, SpeechEnvelope, rms_windows
 from core.state import BotStates, StateManager
 
 # --- Fast Actions to save Ollama time ---
@@ -102,6 +105,145 @@ class TimingTrace:
                 self.turn_id, label, now - self.started_at, delta,
                 f" {extra}" if extra else "",
             )
+
+
+def _p95_ms(seconds):
+    """Nearest rank, including short debug intervals with only a few samples."""
+    ordered = sorted(seconds)
+    return 1000 * ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else 0.0
+
+
+def _log_lip_sync(stats, timing, session, status):
+    """Use the same monotonic turn origin as [TIME], even for queued sentences."""
+    def ms(value):
+        return f"{1000 * value:.2f}" if isinstance(value, (int, float)) and math.isfinite(value) else "na"
+
+    def elapsed(stamp):
+        origin = getattr(timing, "started_at", None)
+        return ms(stamp - origin) if stamp is not None and isinstance(origin, (float, int)) else "na"
+
+    LOG.debug(
+        "[LIP_SYNC] turn=%s utterance=%s status=%s output_rate=%d reported_latency_ms=%s "
+        "clock=turn_ms first_submit_ms=%s first_voiced_pcm_ms=%s first_voiced_submit_ms=%s "
+        "voiced_offset_in_write_ms=%s "
+        "first_envelope_due_ms=%s first_mouth_published_ms=%s first_mouth_rendered_ms=%s "
+        "visual_lead_ms=%s first_visual_due_ms=%s mouth_cleared_ms=%s "
+        "writes=%d write_p95_ms=%.2f write_max_ms=%.2f max_timeline_ahead_ms=%.2f underflows=%d",
+        timing.turn_id, session, status, stats.output_rate, ms(stats.latency_s),
+        elapsed(stats.first_submit), elapsed(stats.first_voiced_pcm), elapsed(stats.first_voiced_submit),
+        ms(stats.voiced_offset), elapsed(stats.first_envelope_due), elapsed(stats.first_mouth_published),
+        elapsed(stats.first_mouth_rendered), ms(stats.visual_lead_s), elapsed(stats.first_visual_due),
+        elapsed(stats.mouth_cleared), stats.writes, _p95_ms(stats.write_times),
+        1000 * max(stats.write_times, default=0), 1000 * stats.max_ahead_s, stats.underflows,
+    )
+
+
+class FaceStats:
+    """Tk-only debug samples. Summarize every five seconds or on a state/HUD change."""
+
+    def __init__(self):
+        self.key = None
+        self.frames = []
+        self.elapsed = 0.0
+        self.text_wait = deque(maxlen=512)
+        self.text_work = deque(maxlen=512)
+        self.text_since_frame = 0.0
+        self.previous_frame_work = (0.0, 0.0)
+        self.stalls = []
+        self.stall_count = 0
+
+    def _select(self, key):
+        if self.key != key:
+            self.flush()
+            self.key = key
+
+    def text_update(self, key, wait, work):
+        # Text callbacks may run after a Tk state change but before its first frame.
+        self._select(key)
+        self.text_wait.append(wait)
+        self.text_work.append(work)
+        self.text_since_frame += work
+
+    def frame(self, key, gap, pose_time, render_time, missed, mouth_changed, *, turn_elapsed):
+        self._select(key)
+        # Keep the gap crossing a state or reporting boundary. The first
+        # procedural frame after PNG singing has no preceding frame interval.
+        if gap >= 0.100:
+            pose, render = self.previous_frame_work
+            text = self.text_since_frame
+            self.stall_count += 1
+            self.stalls.append((gap, turn_elapsed, pose, render, text, max(0, gap - pose - render - text)))
+            self.stalls.sort(reverse=True)
+            del self.stalls[3:]
+        self.previous_frame_work = (pose_time, render_time)
+        self.text_since_frame = 0.0
+        self.frames.append((gap, pose_time, render_time, missed, mouth_changed))
+        self.elapsed += gap
+        if self.elapsed >= 5 or len(self.frames) >= 360:
+            self.flush()
+
+    def flush(self):
+        if self.elapsed > 0:
+            intervals, poses, draws, missed, changes = zip(*self.frames)
+            gaps = [dt for dt in intervals if dt > 0]
+            LOG.debug(
+                "[FACE_STATS] turn=%d state=%s hud=%d frames=%d fps=%.1f "
+                "frame_p50_ms=%.2f frame_p95_ms=%.2f frame_max_ms=%.2f missed_frames=%d "
+                "pose_p95_ms=%.3f render_p95_ms=%.3f render_max_ms=%.3f mouth_updates=%d "
+                "text_updates=%d text_wait_p95_ms=%.2f text_wait_max_ms=%.2f "
+                "text_work_p95_ms=%.2f text_work_max_ms=%.2f",
+                *self.key, len(intervals), len(gaps) / self.elapsed,
+                1000 * statistics.median(gaps), _p95_ms(gaps), 1000 * max(gaps), sum(missed),
+                _p95_ms(poses), _p95_ms(draws), 1000 * max(draws), sum(changes),
+                len(self.text_wait), _p95_ms(self.text_wait), 1000 * max(self.text_wait, default=0),
+                _p95_ms(self.text_work), 1000 * max(self.text_work, default=0),
+            )
+        if self.stalls:
+            details = ";".join(
+                ",".join(f"{1000 * t:.2f}" for t in (stamp, gap, pose, render, text, other))
+                for gap, stamp, pose, render, text, other in self.stalls
+            )
+            LOG.debug(
+                "[FACE_STALL] turn=%d state=%s hud=%d count=%d "
+                "columns=turn_end_ms,gap_ms,prev_pose_ms,prev_canvas_ms,text_ms,unattributed_ms worst=%s",
+                *self.key, self.stall_count, details,
+            )
+        self.frames.clear()
+        self.elapsed = 0.0
+        self.text_wait.clear()
+        self.text_work.clear()
+        self.stalls.clear()
+        self.stall_count = 0
+
+
+class TranscriptUpdates:
+    """FIFO of text appends and draft edits; only Tk drains it."""
+
+    STREAM_DELAY_MS = 40
+    MAX_BATCH_CHARS = 2048
+
+    def __init__(self):
+        self.pending = deque()
+        self.lock = threading.Lock()
+        self.scheduled = False
+
+    def take(self):
+        """Coalesce adjacent text up to one batch, without crossing a draft edit."""
+        with self.lock:
+            posted, first = self.pending[0]
+            if not isinstance(first, str):
+                self.pending.popleft()
+                return posted, first
+            parts = []
+            remaining = self.MAX_BATCH_CHARS
+            while remaining and self.pending and isinstance(self.pending[0][1], str):
+                stamp, text = self.pending.popleft()
+                if len(text) > remaining:
+                    self.pending.appendleft((stamp, text[remaining:]))
+                    text = text[:remaining]
+                parts.append(text)
+                remaining -= len(text)
+        return posted, "".join(parts)
 
 
 class MusicPlayback:
@@ -402,6 +544,8 @@ class BotGUI:
     OVERLAY_WIDTH, OVERLAY_HEIGHT = 400, 300 
     VOICE_DRAFT_TAG = "voice_draft"
     FACE_FRAME_SEC = 1 / 60
+    speech_envelope: SpeechEnvelope | None = None  # Disabled in PNG mode.
+    face_stats: FaceStats | None = None
 
     def __init__(self, master):
         self.master = master
@@ -415,7 +559,7 @@ class BotGUI:
         
         # State
         self.state_manager = StateManager()
-        self.current_volume = 0 
+        self.transcript_updates = TranscriptUpdates()
         self.animations = {}
         self.current_frame_index = 0
         self.current_overlay_image = None
@@ -507,6 +651,10 @@ class BotGUI:
             music = self.music_playback
             if music is not None:
                 music.request_stop("shutdown")
+        if self.speech_envelope is not None:
+            self.speech_envelope.reset()
+        if self.face_stats is not None:
+            self.face_stats.flush()
         LOG.info("--- SHUTDOWN SEQUENCE ---")
         try:
             self.stop_music_button.place_forget()
@@ -596,6 +744,8 @@ class BotGUI:
                 return
             self.mark("interrupt_requested")
             self.interrupted.set()
+        if self.speech_envelope is not None:
+            self.speech_envelope.reset()
         self.thinking_sound_active.clear()
         self.recording_active.clear()
         self.ptt_event.clear()
@@ -643,12 +793,31 @@ class BotGUI:
             self.face_canvas.bind("<Button-1>", self.toggle_hud_visibility)
             self.face_animator = FaceAnimator()
             self.face_engine = FaceEngine(self.face_canvas, self.BG_WIDTH, self.BG_HEIGHT)
+            # A/B calibration without changing the project's audio configuration.
+            lead_ms = DEFAULT_VISUAL_LEAD_MS
+            override = os.getenv("BMO_LIP_SYNC_LEAD_MS")
+            if override is not None:
+                try:
+                    value = float(override)
+                    if math.isfinite(value):
+                        lead_ms = value
+                except ValueError:
+                    pass
+            self.speech_envelope = SpeechEnvelope(self.state_manager, visual_lead_ms=lead_ms)
+            if BMO_DEBUG:
+                self.face_stats = FaceStats()
         except Exception:
             self._fallback_to_png()
 
     def _fallback_to_png(self):
         LOG.exception("[FACE] Procedural rendering failed; using PNGs for this session")
         self.face_engine = None
+        if self.face_stats is not None:
+            self.face_stats.flush()
+            self.face_stats = None
+        if self.speech_envelope is not None:
+            self.speech_envelope.reset()
+            self.speech_envelope = None
         if self.face_canvas is not None:
             self.face_canvas.destroy()
             self.face_canvas = None
@@ -660,10 +829,23 @@ class BotGUI:
         self._last_face_frame = now
         pose = self.face_animator.update(
             dt, state, expression, openness,
-            simulate_speech=self.tts_active.is_set() and not self.interrupted.is_set(),
             hud_visible=self._hud_visible,
         )
-        self.face_engine.render(pose)
+        if self.face_stats is not None:
+            posed = time.perf_counter()
+        mouth_changed = self.face_engine.render(pose)
+        if self.face_stats is not None:
+            drawn = time.perf_counter()
+            if (state == BotStates.SPEAKING and mouth_changed and pose.mouth_openness > 0
+                    and self.speech_envelope is not None):
+                self.speech_envelope.mouth_rendered(drawn)
+            missed = 0 if first else max(0, int((now - self._next_face_frame) / self.FACE_FRAME_SEC))
+            timing = self.timing
+            self.face_stats.frame(
+                (timing.turn_id, state, self._hud_visible), 0.0 if first else dt,
+                posed - now, drawn - posed, missed, mouth_changed,
+                turn_elapsed=now - timing.started_at,
+            )
         if first:
             self.face_canvas.place(x=0, y=0, relwidth=1, relheight=1, bordermode="ignore")
         # Tk timers use whole milliseconds. Carry rounding forward so 16.67 ms
@@ -677,10 +859,19 @@ class BotGUI:
     def update_animation(self):
         if self.exiting:
             return
+        if self.speech_envelope is not None:
+            try:
+                self.speech_envelope.publish_due()
+            except Exception:
+                self.speech_envelope.reset()
+                self.speech_envelope = None
+                LOG.exception("[FACE] Disabling speech motion for this session")
         state, expression, openness = self.state_manager.face_snapshot()
         if self.face_engine is not None:
             if state == BotStates.SINGING:
                 if self._last_face_frame is not None:
+                    if self.face_stats is not None:
+                        self.face_stats.flush()
                     self.face_canvas.place_forget()
                     self._last_face_frame = None
                     self.face_animator.reset()
@@ -768,18 +959,69 @@ class BotGUI:
                 self.overlay_label.place_forget()
         self.master.after(0, _update)
 
+    def _queue_transcript_update(self, update, *, streamed=False):
+        if self.exiting or update == "":
+            return
+        queue = self.transcript_updates
+        posted = time.perf_counter() if self.face_stats is not None else None
+        with queue.lock:
+            queue.pending.append((posted, update))
+            if queue.scheduled:
+                return
+            queue.scheduled = True
+        # Never hold the lock during a Tk call. An active batch already has
+        # a timer, so the model need not ask Tk to schedule each token.
+        self._schedule_transcript_drain(queue.STREAM_DELAY_MS if streamed else 0)
+
+    def _schedule_transcript_drain(self, delay):
+        try:
+            self.master.after(delay, self._drain_transcript_updates)
+        except (RuntimeError, tk.TclError):
+            queue = self.transcript_updates
+            with queue.lock:
+                queue.scheduled = False
+                if self.exiting:
+                    queue.pending.clear()
+            if not self.exiting:
+                raise
+
+    def _drain_transcript_updates(self):
+        queue = self.transcript_updates
+        if self.exiting:
+            with queue.lock:
+                queue.pending.clear()
+                queue.scheduled = False
+            return
+        posted, update = queue.take()
+        stats = self.face_stats
+        started = time.perf_counter() if stats is not None and posted is not None else None
+        try:
+            if isinstance(update, str):
+                self.response_text.config(state=tk.NORMAL)
+                try:
+                    self.response_text.insert(tk.END, update)
+                    self.response_text.see(tk.END)
+                finally:
+                    self.response_text.config(state=tk.DISABLED)
+            else:
+                update()
+        finally:
+            if started is not None:
+                finished = time.perf_counter()
+                stats.text_update((self.timing.turn_id, self.current_state, self._hud_visible),
+                                  started - posted, finished - started)
+            with queue.lock:
+                if self.exiting:
+                    queue.pending.clear()
+                queue.scheduled = bool(queue.pending)
+                delay = None
+                if queue.scheduled:
+                    delay = queue.STREAM_DELAY_MS if isinstance(queue.pending[0][1], str) else 0
+            if delay is not None:
+                self._schedule_transcript_drain(delay)
+
     def append_to_text(self, text, newline=True):
-        def _update():
-            self.response_text.config(state=tk.NORMAL)
-            if newline: 
-                self.response_text.insert(tk.END, text + "\n")
-            else: 
-                self.response_text.insert(tk.END, text)
-            
-            self.response_text.see(tk.END)
-            self.response_text.config(state=tk.DISABLED)
-            
-        self.master.after(0, _update)
+        self._queue_transcript_update(text + "\n" if newline else text)
 
     def update_voice_transcript(self, text, *, final=False):
         if self.exiting:
@@ -811,7 +1053,7 @@ class BotGUI:
                 if rendered is not None:
                     self.master.after_idle(rendered.set)
 
-        self.master.after(0, _update)
+        self._queue_transcript_update(_update)
         if rendered is not None:
             # The turn worker waits, leaving Tk free to redraw before routing.
             while not self.exiting and not rendered.wait(0.05):
@@ -819,12 +1061,7 @@ class BotGUI:
         return not self.exiting
 
     def _stream_to_text(self, chunk):
-        def update_text_stream():
-            self.response_text.config(state=tk.NORMAL)
-            self.response_text.insert(tk.END, chunk)
-            self.response_text.see(tk.END) 
-            self.response_text.config(state=tk.DISABLED)
-        self.master.after(0, update_text_stream)
+        self._queue_transcript_update(chunk, streamed=True)
 
     # =========================================================================
     # 3. ACTION ROUTER
@@ -1659,15 +1896,32 @@ class BotGUI:
                     self.tts_condition.notify_all()
 
     def speak(self, text, timing):
-        clean = re.sub(r"[^\w\s,.!?:-]", "", text)
-        if not clean.strip():
-            timing.mark("tts_skipped", extra="reason=empty")
-            return
-        
-        LOG.info("[PIPER SPEAKING] %r", clean)
-        voice_model = CURRENT_CONFIG.get("voice_model", "piper/en_GB-semaine-medium.onnx")
-        
+        # Start a fresh envelope when each queued utterance actually reaches Piper.
+        envelope = self.speech_envelope
+        session = None
+        stats = LipSyncStats() if BMO_DEBUG and envelope is not None else None
+        status = "failed"
+
+        def observe(operation, *args, **kwargs):
+            """A visual failure must not drop, repeat or fail an audio write."""
+            nonlocal envelope
+            try:
+                return operation(*args, **kwargs)
+            except Exception:
+                envelope.reset(session)
+                envelope = None
+
+        if envelope is not None:
+            session = observe(envelope.begin, stats)
         try:
+            clean = re.sub(r"[^\w\s,.!?:-]", "", text)
+            if not clean.strip():
+                status = "skipped"
+                timing.mark("tts_skipped", extra="reason=empty")
+                return
+
+            LOG.info("[PIPER SPEAKING] %r", clean)
+            voice_model = CURRENT_CONFIG.get("voice_model", "piper/en_GB-semaine-medium.onnx")
             self.current_audio_process = subprocess.Popen(
                 ["./piper/piper", "--model", voice_model, "--output-raw"], 
                 stdin=subprocess.PIPE, 
@@ -1693,44 +1947,77 @@ class BotGUI:
                 use_native_rate = True
 
             sent_audio = False
-            with sd.RawOutputStream(samplerate=native_rate if use_native_rate else PIPER_RATE,
+            output_rate = native_rate if use_native_rate else PIPER_RATE
+            with sd.RawOutputStream(samplerate=output_rate,
                                     channels=1, dtype='int16', 
                                     device=None, latency='low', blocksize=2048) as stream:
+                if envelope is not None:
+                    latency = observe(getattr, stream, "latency", None)
+                    if stats is not None:
+                        stats.output_rate = output_rate
+                        stats.latency_s = latency
+                    if latency is None:
+                        latency = 0.0
                 while not self.interrupted.is_set() and not self.exiting:
                     data = self.current_audio_process.stdout.read(4096)
                     if not data or self.interrupted.is_set() or self.exiting:
                         break
+                    if stats is not None and stats.first_voiced_pcm is None:
+                        stats.pcm_read_at = time.perf_counter()
                     
                     audio_chunk = np.frombuffer(data, dtype=np.int16)
                     if len(audio_chunk) > 0:
                         if not sent_audio:
                             timing.mark("tts_first_pcm")
-                        self.current_volume = np.max(np.abs(audio_chunk))
                         if use_native_rate:
                             num_samples = int(len(audio_chunk) * (native_rate / PIPER_RATE))
                             audio_chunk = scipy.signal.resample(audio_chunk, num_samples).astype(np.int16)
+                        payload = audio_chunk.tobytes()
+                        if envelope is not None:
+                            windows = observe(rms_windows, audio_chunk, output_rate,
+                                              window_ms=envelope.config.window_ms)
+                        if self.interrupted.is_set() or self.exiting:
+                            break
                         if not sent_audio:
                             timing.mark("tts_audio_submit")
                             sent_audio = True
-                        stream.write(audio_chunk.tobytes())
-                    else:
-                        self.current_volume = 0
+                        if envelope is not None:
+                            observe(envelope.submit, session, windows, latency_s=latency)
+                        if stats is not None:
+                            write_start = time.perf_counter()
+                        underflow = stream.write(payload)
+                        if stats is not None:
+                            stats.write_times.append(time.perf_counter() - write_start)
+                            stats.writes += 1
+                        if envelope is not None:
+                            observe(envelope.write_done, session, underflow=underflow)
                 # Normal context exit drains PortAudio. No extra half-second gap
                 # between sentences or before opening the follow-up microphone.
                 if self.interrupted.is_set() or self.exiting:
                     stream.abort()
             if not sent_audio and not self.interrupted.is_set():
                 timing.mark("tts_no_audio")
+            status = "done" if sent_audio else "no_audio"
             return sent_audio and not self.interrupted.is_set() and not self.exiting
                     
         except Exception as e:
             timing.mark("tts_failed", extra=f"error={str(e)!r}")
         finally:
-            self.current_volume = 0 
+            # Normal stream exit has drained. Clear before _tts_worker notifies waiters.
+            if envelope is not None:
+                envelope.reset(session)
             if self.current_audio_process:
                 if self.current_audio_process.stdout: self.current_audio_process.stdout.close()
                 if self.current_audio_process.poll() is None: self.current_audio_process.terminate()
                 self.current_audio_process = None
+            if stats is not None:
+                if self.exiting:
+                    status = "shutdown"
+                elif self.interrupted.is_set():
+                    status = "interrupted"
+                elif envelope is None:
+                    status = "observer_failed"
+                _log_lip_sync(stats, timing, session, status)
 
     def _run_thinking_sound_loop(self, timing):
         time.sleep(0.5)

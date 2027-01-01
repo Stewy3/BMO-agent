@@ -1,10 +1,12 @@
 import json
+import os
 import random
 import threading
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
-from agent import BotGUI, CURRENT_CONFIG, load_config
+from agent import BotGUI, CURRENT_CONFIG, FaceStats, TranscriptUpdates, load_config
+from core.audio_bus import LipSyncStats
 from core.state import BotStates, StateManager
 from ui.face_engine import FaceAnimator, FaceEngine, FacePose
 
@@ -68,16 +70,19 @@ class AnimatorTests(unittest.TestCase):
             self.assertAlmostEqual(getattr(slow, key), getattr(medium, key))
             self.assertAlmostEqual(getattr(medium, key), getattr(fast, key))
 
-    def test_cadence_is_local_to_active_speech_and_releases_quickly(self):
-        self.assertEqual(self.advance(1, BotStates.SPEAKING).mouth_openness, 0)
-        openings = [self.advance(1/30, BotStates.SPEAKING, simulate_speech=True).mouth_openness
-                    for _ in range(120)]
-        cycles = sum(a < 0.4 <= b for a, b in zip(openings, openings[1:]))
-        self.assertTrue(12 <= cycles <= 20)
-        self.assertGreater(max(openings), 0.8)
-        self.assertLess(min(openings), 0.1)
-        self.assertLess(self.advance(0.15, BotStates.SPEAKING).mouth_openness, 0.01)
-        self.assertLess(self.advance(0.15, simulate_speech=True).mouth_openness, 0.01)
+    def test_speaking_uses_only_live_openness_without_second_smoothing(self):
+        self.advance(1, BotStates.THINKING)
+        for expression in ("auto", "excited", "thoughtful"):
+            for level in (0.0, 0.0, 0.25, 0.95, 0.03, 0.0):
+                pose = self.animator.update(1/60, BotStates.SPEAKING, expression, level)
+                self.assertEqual(pose.mouth_openness, level)
+        self.assertGreater(self.animator.pose.brow_tilt, 0)
+
+    def test_no_speech_carryover_after_interruption_or_follow_up(self):
+        for state in (BotStates.IDLE, BotStates.FOLLOW_UP, BotStates.LISTENING):
+            self.animator.update(1/60, BotStates.SPEAKING, "auto", 1.0)
+            pose = self.animator.update(1/60, state, "auto", 1.0)
+            self.assertEqual(pose.mouth_openness, 0.0)
 
 
 class CanvasStub:
@@ -113,14 +118,16 @@ class RendererTests(unittest.TestCase):
 
     def test_items_are_reused_and_identical_pose_does_not_redraw(self):
         initial = set(self.canvas.items)
-        self.face.reset()
+        self.assertTrue(self.face.render(FacePose()))
         calls = self.canvas.draws
-        self.face.render(FacePose())
+        self.assertFalse(self.face.render(FacePose()))
         self.assertEqual(self.canvas.draws, calls)
+        self.assertFalse(self.face.render(FacePose(blink_amount=1)))
+        self.assertTrue(self.face.render(FacePose(mouth_openness=0.5)))
         anim = FaceAnimator(random.Random(7))
         for i in range(300):
-            self.face.render(anim.update(1/30, BotStates.SPEAKING, "happy", 0,
-                                         simulate_speech=True, hud_visible=i > 150))
+            self.face.render(anim.update(1/30, BotStates.SPEAKING, "happy", (i % 10) / 9,
+                                         hud_visible=i > 150))
         self.assertEqual(set(self.canvas.items), initial)
         self.assertEqual(self.canvas.options["bg"], "#98D8C8")
         self.assertEqual(self.canvas.items[self.face.mouth]["fill"], "#14261E")
@@ -157,12 +164,15 @@ class FaceIntegrationTests(unittest.TestCase):
         bot.master = Mock()
         bot.exiting = False
         bot.state_manager = StateManager(BotStates.IDLE)
+        bot.transcript_updates = TranscriptUpdates()
         bot.background_label = Mock()
         bot.tts_active = threading.Event()
         bot.interrupted = threading.Event()
         bot.animations = {"idle": ["idle.png"], "singing": ["a.png", "b.png"]}
         bot.current_frame_index = 0
         self.enterContext(patch.dict(CURRENT_CONFIG, procedural_face=True))
+        # These scheduler tests provide a fixed number of clock samples.
+        self.enterContext(patch("agent.BMO_DEBUG", False))
         self.canvas = self.enterContext(patch("agent.tk.Canvas"))
         self.engine = self.enterContext(patch("ui.face_engine.FaceEngine"))
 
@@ -174,6 +184,20 @@ class FaceIntegrationTests(unittest.TestCase):
                                  ({"procedural_face": None}, True)):
             with patch("builtins.open", mock_open(read_data=json.dumps(config))):
                 self.assertIs(load_config()["procedural_face"], expected)
+
+    def test_lip_sync_advance_default_and_environment_override(self):
+        bot = self.bot
+        for value, expected in ((None, 0.186), ("0", 0), ("500", 0.200), ("bad", 0.186), ("nan", 0.186)):
+            with self.subTest(value=value), patch.dict(os.environ):
+                os.environ.pop("BMO_LIP_SYNC_LEAD_MS", None)
+                if value is not None:
+                    os.environ["BMO_LIP_SYNC_LEAD_MS"] = value
+                bot._init_face_engine()
+                bus = bot.speech_envelope
+                stats = LipSyncStats()
+                session = bus.begin(stats)
+                bus.submit(session, ((0.1, 0.8),), latency_s=0.25)
+                self.assertEqual(stats.visual_lead_s, expected)
 
     def test_canvas_below_hud_and_one_callback_per_tick(self):
         bot = self.bot
@@ -187,10 +211,10 @@ class FaceIntegrationTests(unittest.TestCase):
             bot.update_animation()
         # 60 FPS leaves about 14 ms after a 3 ms render.
         bot.master.after.assert_called_once_with(14, bot.update_animation)
-        self.assertTrue(bot.face_animator.update.call_args.kwargs["simulate_speech"])
+        self.assertEqual(bot.face_animator.update.call_args.args[3], 0.0)
         bot.interrupted.set()
         bot.update_animation()
-        self.assertFalse(bot.face_animator.update.call_args.kwargs["simulate_speech"])
+        self.assertEqual(bot.face_animator.update.call_args.args[3], 0.0)
         self.assertEqual(bot.master.after.call_count, 2)
         bot.exiting = True
         bot.update_animation()
@@ -207,6 +231,79 @@ class FaceIntegrationTests(unittest.TestCase):
                 bot.update_animation()
         delays = [c.args[0] for c in bot.master.after.call_args_list]
         self.assertEqual(delays, [17, 16, 17, 17])
+
+    def test_debug_aggregates_frame_cost_stalls_and_transcript_delay_by_state(self):
+        bot = self.bot
+        bot.turn_timing = Mock(turn_id=3, started_at=0)
+        bot.response_text = Mock()
+        with patch("agent.BMO_DEBUG", True):
+            bot._init_face_engine()
+        bot.face_engine.render.return_value = True
+        with self.assertLogs("bmo", "DEBUG") as logs:
+            with patch("agent.time.perf_counter", side_effect=[1, 1.001, 1.003, 1.003]):
+                bot.update_animation()
+            bot.master.after.assert_called_once_with(14, bot.update_animation)
+            with patch("agent.time.perf_counter", side_effect=[1.004, 1.012, 1.014]):
+                bot._stream_to_text("Hello")
+                bot.master.after.call_args.args[1]()
+            for start in (1.017, 1.034, 1.122):
+                with patch("agent.time.perf_counter", side_effect=[
+                    start, start + 0.001, start + 0.003, start + 0.003,
+                ]):
+                    bot.update_animation()
+            self.assertFalse(logs.records)
+            bot.state_manager.set_state(BotStates.THINKING)
+            with patch("agent.time.perf_counter", return_value=1.139):
+                bot.update_animation()
+        summary, = [r.getMessage() for r in logs.records]
+        self.assertIn("[FACE_STATS] turn=3 state=idle hud=0 frames=4", summary)
+        self.assertIn("frame_p50_ms=17.00 frame_p95_ms=88.00 frame_max_ms=88.00", summary)
+        self.assertIn("missed_frames=4", summary)
+        self.assertIn("pose_p95_ms=1.000 render_p95_ms=2.000", summary)
+        self.assertIn("mouth_updates=4", summary)
+        self.assertIn("text_updates=1 text_wait_p95_ms=8.00", summary)
+        self.assertIn("text_work_p95_ms=2.00", summary)
+        bot.response_text.insert.assert_called_once_with("end", "Hello")
+
+    def test_text_before_first_speaking_frame_is_not_charged_to_idle(self):
+        bot = self.bot
+        bot.turn_timing = Mock(turn_id=8, started_at=0)
+        bot.response_text = Mock()
+        with patch("agent.BMO_DEBUG", True):
+            bot._init_face_engine()
+        bot.face_engine.render.return_value = True
+        with self.assertLogs("bmo", "DEBUG") as logs:
+            bot.update_animation()
+            bot.update_animation()
+            bot.state_manager.set_state(BotStates.SPEAKING)
+            bot._stream_to_text("private text")
+            bot.master.after.call_args.args[1]()
+            bot.update_animation()
+            bot.face_stats.flush()
+        idle, speaking = logs.output
+        self.assertIn("state=idle", idle)
+        self.assertIn("text_updates=0", idle)
+        self.assertIn("state=speaking", speaking)
+        self.assertIn("text_updates=1", speaking)
+        self.assertNotIn("private text", speaking)
+
+    def test_debug_reporting_window_and_singing_do_not_change_scheduling(self):
+        bot = self.bot
+        bot.turn_timing = Mock(turn_id=5, started_at=0)
+        with patch("agent.BMO_DEBUG", True):
+            bot._init_face_engine()
+        bot.face_engine.render.return_value = False
+        with self.assertLogs("bmo", "DEBUG") as logs:
+            for tick in range(303):
+                with patch("agent.time.perf_counter", return_value=tick / 60):
+                    bot.update_animation()
+            bot.state_manager.set_state(BotStates.SINGING)
+            bot.update_animation()
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn("fps=60.0", logs.output[0])
+        self.assertIn("mouth_updates=0", logs.output[0])
+        self.assertEqual(bot.master.after.call_count, 304)
+        bot.master.after.assert_called_with(100, bot.update_animation)
 
     def test_tap_repositions_face_and_preserves_controls_and_snapshot(self):
         bot = self.bot
@@ -233,6 +330,21 @@ class FaceIntegrationTests(unittest.TestCase):
             widget.place_forget.assert_called_once()
         self.assertFalse(bot.stop_music_button.mock_calls)
 
+    def test_debug_keeps_three_worst_stalls_and_records_unattributed_time(self):
+        stats = FaceStats()
+        key = (1, BotStates.IDLE, False)
+        end = 0.0
+        stats.frame(key, 0, 0.001, 0.002, 0, False, turn_elapsed=end)
+        for gap in (0.25, 0.18, 0.4, 0.1):
+            stats.text_update(key, 0.01, 0.05)
+            end += gap
+            stats.frame(key, gap, 0.001, 0.002, 5, False, turn_elapsed=end)
+        with self.assertLogs("bmo", "DEBUG") as logs:
+            stats.flush()
+        self.assertIn("[FACE_STALL] turn=1 state=idle hud=0 count=4", logs.output[1])
+        self.assertIn("worst=830.00,400.00,1.00,2.00,50.00,347.00;", logs.output[1])
+        self.assertEqual(len(logs.output[1].split("worst=")[1].split(";")), 3)
+
     def test_singing_uses_png_then_restores_the_same_canvas(self):
         bot = self.bot
         bot._init_face_engine()
@@ -253,6 +365,7 @@ class FaceIntegrationTests(unittest.TestCase):
         self.bot._init_face_engine()
         self.bot.update_animation()
         self.canvas.assert_not_called()
+        self.assertIsNone(self.bot.speech_envelope)
         self.bot.background_label.config.assert_called_once_with(image="idle.png")
         self.bot.master.after.assert_called_once_with(500, self.bot.update_animation)
 

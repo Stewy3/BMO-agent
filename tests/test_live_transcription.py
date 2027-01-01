@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from agent import BotGUI, BotStates, TimingTrace
+from agent import BotGUI, BotStates, TimingTrace, TranscriptUpdates
 from speech_transcription import LiveWhisper, parse_whisper_output
 
 
@@ -86,9 +86,9 @@ class TranscriptBox:
         self.text = self.text[:start] + self.text[end:]
         self.draft = ()
 
-    def insert(self, index, line, tags):
+    def insert(self, index, line, tags=()):
         assert self.state == "normal"
-        start = len(self.text) if index == "end-1c" else index
+        start = len(self.text) if index in ("end", "end-1c") else index
         self.text = self.text[:start] + line + self.text[start:]
         if tags:
             self.draft = (start, start + len(line))
@@ -106,6 +106,7 @@ class WakeTranscriptTests(unittest.TestCase):
         bot.turn_id = 0
         bot.turn_timing = None
         bot.idle_timing = TimingTrace(0)
+        bot.transcript_updates = TranscriptUpdates()
         bot.wake_vad = None
         bot.master = Mock()
         bot.master.after.side_effect = lambda _ms, func, *args: func(*args)
@@ -184,6 +185,30 @@ class WakeTranscriptTests(unittest.TestCase):
                     bot.exiting = True
             turn.result(timeout=2)
         bot.chat_and_respond.assert_called_once_with("What time is it?", img_path=None)
+
+    def test_follow_up_draft_and_final_run_after_pending_reply(self):
+        bot = self.make_bot()
+        callbacks = Queue()
+        bot.master.after.side_effect = lambda _ms, func, *args: callbacks.put((func, args))
+        bot.master.after_idle.side_effect = lambda func: callbacks.put((func, ()))
+        bot._stream_to_text("Previous reply.")
+        bot.append_to_text("")
+        bot.update_voice_transcript("Next")
+        bot.record_voice_adaptive = Mock(return_value="input.wav")
+        bot._play_ack = Mock()
+        bot.transcribe_audio.return_value = "Next question"
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            turn = worker.submit(bot.run_turn, "FOLLOW_UP")
+            try:
+                # The final transcript queues behind the reply and the draft.
+                for _ in range(5):  # Append, HUD visibility, draft, final, after_idle.
+                    callback, args = callbacks.get(timeout=2)
+                    callback(*args)
+                self.assertEqual(bot.response_text.text, "BOT: Hello!\nPrevious reply.\nYOU: Next question\n")
+                turn.result(timeout=2)
+                bot.chat_and_respond.assert_called_once_with("Next question", img_path=None)
+            finally:
+                bot.exiting = True
 
     def test_empty_final_clears_draft_and_never_routes_it(self):
         bot = self.make_bot()

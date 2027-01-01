@@ -65,6 +65,7 @@ class FaceAnimator:
 
     def reset(self):
         self.pose = FacePose(eye_scale_y=0.1)
+        self._was_speaking = False
         self.elapsed = 0.0
         self.blink_start = self.rng.uniform(3, 6)
         self.next_glance = self.rng.uniform(1.8, 3.5)
@@ -92,15 +93,8 @@ class FaceAnimator:
             self.next_glance = self.glance_end + self.rng.uniform(2, 4)
         return self.glance if self.elapsed < self.glance_end else (0.0, 0.0)
 
-    def _cadence(self):
-        # Temporary visual rhythm only. Vary syllable spacing and depth independently.
-        t = self.elapsed * math.tau
-        phase = 4 * t + 0.65 * math.sin(1.1 * t)
-        depth = 0.75 + 0.25 * math.sin(0.83 * t)
-        return depth * (0.5 - 0.5 * math.cos(phase))
-
     def update(self, dt: float, state: str, expression: str, mouth_openness: float,
-               *, simulate_speech: bool = False, hud_visible: bool = False) -> FacePose:
+               *, hud_visible: bool = False) -> FacePose:
         dt = max(0.0, dt)
         self.elapsed += dt
         if expression == FaceExpressions.AUTO:
@@ -118,21 +112,26 @@ class FaceAnimator:
         elif state == BotStates.CAPTURING:
             lean = 1.025
 
-        opening = max(target.mouth_openness, mouth_openness)
-        if simulate_speech and state == BotStates.SPEAKING:
-            opening = max(opening, self._cadence())
-
         # Exponential smoothing keeps transition duration independent of frame rate.
         prev = self.pose
         weight = 1 - math.exp(-10.5 * dt)
-        mouth_weight = 1 - math.exp(-36 * dt)
+        speaking = state == BotStates.SPEAKING
+        if speaking:
+            # The speech envelope already owns attack/release. Even an excited
+            # expression must allow silence while waiting for the first PCM.
+            opening = mouth_openness
+        else:
+            # Do not carry a vowel across an interrupt or into follow-up listening.
+            resting = 0.0 if self._was_speaking else prev.mouth_openness
+            opening = _mix(resting, target.mouth_openness, 1 - math.exp(-36 * dt))
+        self._was_speaking = speaking
         self.pose = FacePose(
             eye_scale_x=_mix(prev.eye_scale_x, target.eye_scale_x, weight),
             eye_scale_y=_mix(prev.eye_scale_y, target.eye_scale_y, weight),
             gaze_x=_mix(prev.gaze_x, gaze_x, weight),
             gaze_y=_mix(prev.gaze_y, gaze_y, weight),
             blink_amount=self._blink(),
-            mouth_openness=_mix(prev.mouth_openness, min(1.0, opening), mouth_weight),
+            mouth_openness=opening,
             smile_amount=_mix(prev.smile_amount, target.smile_amount, weight),
             cheek_intensity=_mix(prev.cheek_intensity, target.cheek_intensity, weight),
             bob_offset=3 * math.sin(self.elapsed * math.tau / 4.2),
@@ -194,19 +193,21 @@ class FaceEngine:
         self.tongue = c.create_polygon(0, 0, 0, 0, 0, 0, fill="#DB7486", outline="", smooth=True)
 
     def _place(self, item, *points):
-        """Avoid Tcl calls for hidden items and subpixel changes."""
+        """Return whether this frame sent new coordinates to Tk."""
         if not points:
             if item not in self._hidden:
                 self.canvas.itemconfigure(item, state=tk.HIDDEN)
                 self._hidden.add(item)
-            return
+            return False
         coords = tuple(round(v) for v in points)
-        if self._coordinates.get(item) != coords:
+        changed = self._coordinates.get(item) != coords
+        if changed:
             self.canvas.coords(item, *coords)
             self._coordinates[item] = coords
         if item in self._hidden:
             self.canvas.itemconfigure(item, state=tk.NORMAL)
             self._hidden.remove(item)
+        return changed
 
     def _draw_cheeks(self, pose):
         intensity = round(32 * pose.cheek_intensity) / 32
@@ -252,7 +253,7 @@ class FaceEngine:
             top.append((x, y - s * upper * arch))
             bottom.append((x, y + s * lower * arch))
         outline = top + bottom[-2:0:-1]
-        self._place(self.mouth, *(v for point in outline for v in point))
+        changed = self._place(self.mouth, *(v for point in outline for v in point))
 
         # Grow the accents inside the contour, without a pop at the threshold.
         for item, threshold, edge, span, height in ((self.tongue, 0.52, bottom, 4, -27),
@@ -267,15 +268,17 @@ class FaceEngine:
             inner = [(x, y + depth * (1 - ((j - span) / span) ** 2))
                      for j, (x, y) in enumerate(lip)]
             self._place(item, *(v for point in lip + inner[::-1] for v in point))
+        return changed
 
-    def render(self, pose: FacePose) -> None:
+    def render(self, pose: FacePose) -> bool:
+        """Draw the pose and report a mouth geometry submission, not screen presentation."""
         # Make room for the transcript without moving or resizing any HUD widget.
         self.scale = min(self.width / 800, self.height / 480) * pose.lean_scale * (1 - 0.24 * pose.hud_fraction)
         self.cx = self.width * 0.5
         self.cy = self.height * (0.49 - 0.21 * pose.hud_fraction) + pose.bob_offset
         self._draw_cheeks(pose)
         self._draw_eyes(pose)
-        self._draw_mouth(pose)
+        return self._draw_mouth(pose)
 
     def reset(self) -> None:
         self.render(FacePose())
