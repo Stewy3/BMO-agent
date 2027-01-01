@@ -1,6 +1,6 @@
 # BMO architecture
 
-Runtime reference for [the BMO skill](SKILL.md) through Milestone 2.1 on `main`. The [roadmap](../../../Design.md) describes future work too. `core/audio_bus.py` and `ui/face_engine.py` are planned for Milestone 3; neither is part of this baseline.
+Runtime reference for [the BMO skill](SKILL.md) through Milestone 3 on `dynamic_face`. At the Milestone 3 review, `main` contains the Milestone 2.1 baseline; the Canvas renderer and RMS lip-sync are on the feature branch. The [roadmap](../../../Design.md) describes future work too.
 
 ## Turn loop
 
@@ -98,6 +98,8 @@ updates in the HUD. For wake-score debug logs, set `BMO_DEBUG=1`.
 - Turn 0 covers startup, standby and the window between turns: `follow_up_open`, `follow_up_speech_detected`, `follow_up_timeout` or `follow_up_cancelled`. Accepted speech gets a new `trigger source=FOLLOW_UP`; `follow_up_exit` belongs to that turn.
 - Measure trigger-to-output with the first `tts_audio_submit` elapsed time, not its `dt`. Compare `llm_first_content`, `tts_first_sentence`, `tts_queued`, `tts_start`, `tts_first_pcm` and `llm_done` on the same turn. Audio submission can precede `llm_done`. `tts_done` is per utterance, not proof of success; `turn_end` follows the worker's TTS wait.
 - For an unexpected return to standby, check `tool_intent_rejected`, `tool_retry_start` / `tool_retry_done`, `camera_failed` / `camera_fallback`, `record_failed` and `tts_failed` before attributing it to the timeout.
+- `BMO_DEBUG=1 bash ./start_agent.sh` enables `[FACE_STATS]` (callback cadence, frame intervals, render and transcript costs) and `[FACE_STALL]` (worst gaps of at least 100 ms, with measured work and unattributed time). A long frame gap is not necessarily expensive Canvas math or a text callback; some gaps occurred with neither. Tk callback FPS is not the measured display presentation rate.
+- `[LIP_SYNC]` reports one summary per Piper utterance. With `clock=turn_ms`, compare `first_voiced_submit_ms`, `first_envelope_due_ms` (unadvanced), `first_visual_due_ms` (corrected), `first_mouth_published_ms` and `first_mouth_rendered_ms`. `mouth_cleared_ms` is the software reset, not the last displayed motion. `reported_latency_ms` is a PortAudio estimate and `visual_lead_ms` is the applied advance. None of these markers measures when sound reaches the listener or pixels reach the screen.
 
 ## Memory
 
@@ -117,11 +119,19 @@ stream; the native-rate recording still goes to Whisper. `setup.sh` provisions
 the matching weights only if absent. Missing weights or inference errors fall
 back to the volume threshold with the same timeouts.
 
-Piper is spawned per utterance: `./piper/piper --model <voice> --output-raw`. Playback is 22050 Hz mono int16, or resampled to the output device rate if 22050 is rejected.
+Piper is spawned per utterance: `./piper/piper --model <voice> --output-raw`. `speak` reads up to 4096 bytes of mono int16 PCM. It writes the bytes to the existing blocking `RawOutputStream` with a 2048-frame block size, at 22050 Hz or the output device's rate after the existing resampling fallback.
 
 `queue_tts` stores `(text, timing)` and signals `tts_condition`. `_tts_worker` sets `tts_active` when dequeuing, calls `speak`, updates `playback_ok` and notifies waiters. `begin_turn` resets `playback_ok`; a failed utterance keeps it false for that turn. Except during shutdown, `wait_for_tts` requires both an empty queue and an inactive worker. Normal output drains on stream close; interruption aborts it. Do not add a fixed post-speech delay or a second playback path.
 
 Thinking clips loop from `sounds/thinking_sounds/` while `thinking_sound_active` is set. Music and TTS both use the output device, so thinking audio is cleared before a song.
+
+## RMS lip-sync
+
+Only procedural mode enables [`SpeechEnvelope`](../../../core/audio_bus.py). The Piper worker observes output PCM **after** any resampling, at the actual output rate. A full 22050 Hz read gives five ~18.6 ms RMS windows without changing the PCM bytes or write sizes. The envelope uses a 0.006 noise floor, fixed gain of 8, and 15 ms attack / 35 ms release. Sound effects and music never feed it.
+
+The worker timestamps the envelope at submission and retains up to 64 windows, not audio. The timeline estimates playback using reported stream latency and submitted sample durations; a write underflow re-anchors the estimate. The existing Tk tick samples this timeline, skips expired windows and publishes `mouth_openness` to `StateManager`. No additional audio stream or timing thread is involved. Keep locks outside audio I/O and let the existing playback/drain lifecycle control follow-ups. Completion, failure, Space, shutdown and renderer fallback clear pending mouth motion; stale utterances cannot republish it.
+
+The app requests a 186 ms visual advance, capped at 200 ms and at the stream's reported latency (zero advance if latency is unavailable). It advances the visual sample time, not the audio or the underlying timeline. Launch with `BMO_DEBUG=1 BMO_LIP_SYNC_LEAD_MS=0 bash ./start_agent.sh` for an unadvanced comparison; omit the override to restore the default. Keep the same screen and speaker between runs. On the tested Bluetooth route the applied advance was 185.76 ms; the owner confirmed short-reply onset and closure aligned. The envelope tracks loudness, not phonemes. Longer replies can still appear to drift, and frame stalls remain a separate issue. Confirm physical sync with the screen and audible speaker in the same recording before changing calibration.
 
 ## GUI states
 
@@ -142,14 +152,16 @@ Tests that bypass `BotGUI.__init__` with `__new__` should initialize
 `bot.state_manager = StateManager(initial_state)` and drain scheduled callbacks
 before asserting a transition.
 
-`load_animations` loads eight PNG sequences at 800×480 and aliases `FOLLOW_UP` to `LISTENING`. `update_animation` cycles every 500 ms except speaking (random frame, 50 ms) and singing (sequential, 100 ms). The loader can create a blue placeholder; the renderer uses idle for an absent or empty sequence.
+With `procedural_face` enabled, [`FaceAnimator` and `FaceEngine`](../../../ui/face_engine.py) use elapsed time and retained Canvas items for blinking, gaze, breathing and mouth shapes. `BotGUI.update_animation` owns one frame timer with a 60 FPS target and skips missed deadlines. It reads state, expression and mouth openness together via `StateManager.face_snapshot()`. During `SPEAKING`, the animator uses the already-smoothed audio envelope directly; a `SPEAKING` state or `tts_active` alone cannot start mouth motion.
 
-For Milestone 3, distinguish the `SPEAKING` state from actual audio. It can start on the first visible token, before the first PCM block. `speak` reads 4096 bytes of mono int16 PCM at a time, sets `current_volume` to the absolute peak before optional output resampling, and resets it in cleanup. This is not RMS, not a `StateManager` field and not used for rendering. Preserve Tk thread ownership, the PNG fallback (especially singing), and the separate music stream.
+PNG mode remains available via `procedural_face=false` or after a procedural renderer failure. `load_animations` loads eight PNG sequences at 800×480 and aliases `FOLLOW_UP` to `LISTENING`. PNG frames cycle every 500 ms except speaking (random frame, 50 ms) and singing (sequential, 100 ms). Singing always uses PNGs and retains its separate playback stream.
 
 The transcript HUD opens on wake and follow-up turns. Click the face to show or hide
 the transcript, status line, and Exit button. Camera overlay appears during
 thinking and speaking when an image path is set. The **Stop singing** button
 is independent of the HUD.
+
+`TranscriptUpdates` preserves FIFO order across bot text appends and Whisper draft/final callbacks. Tk coalesces adjacent text into one pending drain with 40 ms streamed batches of up to 2048 characters. Draft/final callbacks remain ordering boundaries, and the final transcript still reaches the Tk idle barrier before routing. Batching reduces widget calls but does not guarantee that each callback is fast.
 
 ## Config keys that matter
 
@@ -159,6 +171,7 @@ is independent of the HUD.
 | `vision_model` | Image turns. Live value `moondream`. |
 | `voice_model` | Piper `--model`. Live value `piper/bmo.onnx`. |
 | `follow_up_timeout_sec` | Speech-start window. Numeric 0–60 seconds; 0 disables it. Missing or invalid values default to 6.0. |
+| `procedural_face` | Boolean, defaults to `true`. `false` selects PNGs and disables RMS lip-sync. Singing uses PNGs either way. |
 | `system_prompt` | BMO identity and personality. Missing, blank or non-string values use `DEFAULT_CONFIG`. |
 | `system_prompt_extras` | Concise spoken style and one clarifying question for vague requests. Same fallback rules. |
 | `camera_rotation` | Degrees applied after `rpicam-still`. Live value `180`. |
@@ -175,6 +188,6 @@ is independent of the HUD.
 
 ## Regression checks
 
-Run `./venv/bin/python -B -m unittest discover -s tests -v` from the project root. Start with `test_follow_up.py`, `test_conversation_memory.py`, `test_sentence_streaming.py` and `test_camera_recovery.py` for Milestone 2 behavior. For rendering changes also check `test_state_manager.py`, `test_agent_timing.py` and `test_music_playback.py` under `tests/`.
+Run `./venv/bin/python -B -m unittest discover -s tests -v` from the project root. Start with `test_follow_up.py`, `test_conversation_memory.py`, `test_sentence_streaming.py` and `test_camera_recovery.py` for Milestone 2 behavior. For Milestone 3, use `test_face_engine.py`, `test_audio_bus.py`, `test_tts_lip_sync.py` and `test_transcript_batching.py`; retain state, timing, live transcription and music regressions.
 
 On the Pi, try a wake turn, a reply without the wake word, silence, a compound farewell, Enter for push-to-talk and Space during speech. Check that a forest adventure stays conversational and that an explicit photo request gets vision or a spoken failure. Verify the listening face, camera overlay and Stop singing button with the HUD hidden. Mocks do not validate physical playback or display timing.
