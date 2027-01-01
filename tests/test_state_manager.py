@@ -18,7 +18,7 @@ class StateManagerTests(unittest.TestCase):
 
     def test_face_names_and_duplicate_transitions(self):
         manager = StateManager()
-        for name in ("idle", "listening", "thinking", "speaking", "singing",
+        for name in ("idle", "follow_up", "listening", "thinking", "speaking", "singing",
                      "error", "capturing", "warmup"):
             with self.subTest(name=name):
                 state = getattr(BotStates, name.upper())

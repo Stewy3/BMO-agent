@@ -5,6 +5,7 @@ from threading import Lock
 
 class BotStates:
     IDLE = "idle"
+    FOLLOW_UP = "follow_up"
     LISTENING = "listening"
     THINKING = "thinking"
     SPEAKING = "speaking"
