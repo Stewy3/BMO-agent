@@ -9,6 +9,12 @@ This project turns a Raspberry Pi into a fully functional, conversational AI age
 
 **It is designed as a blank canvas:** You can easily swap the face images and sound effects to create your own character!
 
+## Project documentation
+
+The [documentation guide](docs/README.md) links the current implementation to the
+[design and roadmap](Design.md). Read the [architecture decision records](docs/adr/README.md)
+for the reasoning, trade-offs and Raspberry Pi test evidence behind each major choice.
+
 ## ✨ Features
 
 * **100% Local Intelligence**: Powered by **Ollama** (LLM) and **Whisper.cpp** (Speech-to-Text). No API fees, no cloud data usage.
@@ -34,6 +40,7 @@ This project turns a Raspberry Pi into a fully functional, conversational AI age
 ```text
 be-more-agent/
 ├── agent.py                   # The main brain script
+├── docs/                      # Documentation guide and architecture decisions
 ├── setup.sh                   # Auto-installer script
 ├── wakeword.onnx              # OpenWakeWord model (The "Ear")
 ├── config.json                # User settings (Models, Prompt, Hardware)

@@ -16,6 +16,12 @@ BMO is a local, on-device desktop assistant. The character is BMO from Adventure
 
 Read [Design.md](../../../Design.md) in full before editing, then [architecture.md](architecture.md) for the running implementation. The design includes future modules. Work only on the requested milestone and files; never rewrite `agent.py` wholesale.
 
+## Architecture decisions
+
+Before changing behavior, consult the [ADR index](../../../docs/adr/README.md) and read the relevant accepted records. For face or audio work, start with [state ownership](../../../docs/adr/0001-centralized-state-management.md) and [playback timing](../../../docs/adr/0004-sentence-streamed-tts.md).
+
+Preserve accepted decisions unless the user explicitly authorizes a replacement. For a significant new choice, recommend a [new ADR](../../../docs/adr/template.md) and follow the [recording process](../../../docs/adr/README.md#recording-a-decision) when documentation is in scope. Supersede rather than rewrite historical reasoning. Routine implementation changes only need the runtime reference kept current.
+
 ## Current baseline
 
 `main` includes Milestone 1 (state manager and skill registry), Milestone 2 (follow-up conversation, paired history and sentence-streamed TTS), and 2.1 (camera intent checks, recovery and compound farewells). The owner tested these changes on the Pi. The Milestone 2.1 baseline has 75 passing tests.
