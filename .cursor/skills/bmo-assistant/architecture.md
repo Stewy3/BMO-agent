@@ -1,6 +1,6 @@
 # BMO architecture
 
-Runtime reference for [the BMO skill](SKILL.md). This describes the merged Milestone 1 code, not the full [roadmap](../../../Design.md).
+Runtime reference for [the BMO skill](SKILL.md) through Milestone 2.1 on `main`. The [roadmap](../../../Design.md) describes future work too. `core/audio_bus.py` and `ui/face_engine.py` are planned for Milestone 3; neither is part of this baseline.
 
 ## Turn loop
 
@@ -15,17 +15,20 @@ Runtime reference for [the BMO skill](SKILL.md). This describes the merged Miles
    `LiveWhisper` decodes growing audio snapshots on a worker; one draft at
    a time, with no pending backlog. The drafts replace one `YOU:` line in the
    HUD. Push-to-talk records until Enter again and has no live drafts.
-4. The recording is written to WAV and an ack clip from `sounds/ack_sounds/` plays.
+4. `save_audio_buffer` writes the WAV and normally plays a clip from `sounds/ack_sounds/`. Follow-ups defer acknowledgement until the final transcript passes the exit check.
 5. `transcribe_audio` runs whisper-cli (English, 4 threads) on the full recording
-   and joins all transcript segments. For a wake turn, the final text replaces
+   and joins all transcript segments. For wake and follow-up turns, the final text replaces
    the draft before `chat_and_respond` runs. If a draft decode fails, the final
    pass still runs; if the final transcript is empty, nothing is sent.
-6. After `run_turn` returns, `safe_main_execution` closes any remaining wake input,
-   marks `turn_end`, and waits for a fresh trigger. There is no `FOLLOW_UP` state.
+6. `run_turn` returns whether to invite a follow-up. `safe_main_execution` closes any remaining input, waits for TTS, marks `turn_end` and clears the turn trace. On the next iteration it either calls `listen_for_follow_up` or returns to `detect_wake_word_or_ptt`. Conversation turns do not recurse.
 
-Space during speaking or thinking sets `interrupted`, clears the TTS queue,
-and kills the Piper process. During singing, Space and the **Stop singing**
-button cancel only the current song, allowing the next turn to run normally.
+## Follow-up and interruption
+
+- `_finish_reply` waits for playback to drain. A successful, uninterrupted spoken response can open `FOLLOW_UP` (“Still listening...”) if `follow_up_timeout_sec > 0`. Greeting clips, music, empty turns and failed playback do not open the window. `IDLE` (“Waiting...”) means standby, not follow-up.
+- `listen_for_follow_up` opens one native-rate input stream, reads 30 ms blocks and retains up to 12 blocks (360 ms) of pre-roll. On `no_speech` at the detector's 3 s deadline, it renews the detector, not the mic or the overall timeout. Silero can confirm speech just after the deadline if onset was in time. RMS remains the fallback.
+- On speech, the worker starts a new `FOLLOW_UP` turn, enters `LISTENING` and hands the stream, cleanup scope, detector and pre-roll to `_record_wake_command`. It reuses the wake path's live drafts, endpointing and 30 s recording limit. Enter can switch the window to push-to-talk. Silence or capture failure releases the input and returns to standby.
+- `is_exit_phrase` runs **only** on the final follow-up transcript. It matches the whole normalized utterance, including compound closings such as “Thanks Beemo. I'm done talking.” An exit skips acknowledgement, routing, TTS and history. “Thanks, but I have another question” continues normally.
+- Space cancels listening, follow-up, capture, thinking or speech via `interrupted`, clears queued speech and terminates active Piper. The worker clears cancellation before waiting for a fresh trigger. During singing, Space and **Stop singing** cancel only the current song.
 
 Exit (Escape or the Exit button) saves memory, unloads the text model (`keep_alive=0`), and stops audio.
 
@@ -34,11 +37,11 @@ Exit (Escape or the Exit button) saves memory, unloads the text model (`keep_ali
 `chat_and_respond` order:
 
 1. Phrases `forget everything` / `reset memory` clear session memory and rewrite `memory.json` with the current system prompt.
-2. With `img_path is None`, `detect_fast_action(text)` runs before text inference. Music and time need no Ollama call. Successful camera capture re-enters `chat_and_respond` with the image, skipping the router and calling the vision model once.
-3. On a miss or an image turn, `ollama.chat` streams with `think=False` and `OLLAMA_OPTIONS` (`temperature` 0.7, 4 threads).
-4. If the stream contains `{"` or `action:`, the rest is treated as a tool call. `extract_json_from_text` parses the first `{...}` object.
-5. Plain chat already streams to Piper. When a chunk contains `.`, `!`, `?` or a newline, `chat_and_respond` checks the accumulated `sentence_buffer` and queues eligible text. It does not explicitly flush an unpunctuated tail at end of stream.
-6. Ordinary **model-routed** tool results get a second, non-streaming `ollama.chat` call with `think=False` for a one-sentence summary. Fast-path results like the time go directly to TTS.
+2. With `img_path is None`, `detect_fast_action(text)` runs before text inference. Music and time need no Ollama call. Camera requests must pass the [camera checks](#camera-checks).
+3. `_model_responses` reads Ollama on a daemon thread through a request-local queue. The turn worker can stop waiting on Space; a late response cannot feed the next turn. Calls use `think=False`, `temperature=0.7`, four threads and top-level `keep_alive=-1` for text or `0` for vision.
+4. `stream_reply` feeds only visible content to the HUD and speech. `VisibleText` strips split `<think>` blocks. Accumulated output starting with `{` or containing a JSON object opener or `action:` switches to tool handling. `extract_json_from_text` parses the request.
+5. `SentenceBuffer.feed` queues complete sentences while generation continues. It handles multiple sentences in one chunk, split decimals and common abbreviations. `flush` emits a speakable unpunctuated tail only after an uninterrupted plain-text stream.
+6. Ordinary model-routed tool results get a non-streaming one-sentence summary. Fast results like the time and local fallbacks use `_speak_reply`. Both streamed and fixed speech finish through `_finish_reply`.
 
 ## Fast actions and execution
 
@@ -62,7 +65,7 @@ Sentinels from `execute_action_and_get_result`:
 | Return | Meaning |
 | --- | --- |
 | `ACTION_COMPLETE_NO_TTS` | Music (or similar) already played. Return to idle. |
-| `IMAGE_CAPTURE_TRIGGERED` | Requests `capture_image()`. On success, send the same text with `current_image.jpg` (rotated by `camera_rotation`) to `vision_model`. |
+| `IMAGE_CAPTURE_TRIGGERED` | Calls `handle_camera_request` for capture, vision handoff or a spoken fallback. |
 | `CHAT_FALLBACK::<text>` | Unknown action whose `value` looks like a sentence. Speak that sentence. |
 | `INVALID_ACTION` | Speak a short "not sure" line. |
 | `SEARCH_EMPTY` / `SEARCH_ERROR` | Fixed spoken fallbacks. DuckDuckGo tries news, then text, region `us-en`, one result. |
@@ -74,33 +77,33 @@ aborts queued song audio on cancellation, and closes the stream before
 returning to idle. The same turn logs `music_stop_requested` (button, Space,
 or shutdown) and `music_done` (`finished`, `stopped`, or `error`).
 
-Vision messages are a single user turn with `images`. They do not include chat memory.
+## Camera checks
+
+`has_camera_intent` checks the user's transcript, not model-supplied arguments. A rejected fast match falls through to chat. A rejected model action (`capture_image`, `look` or `see`) gets **one** streamed retry on the same turn with the conversation history and a temporary text-only instruction. Never dispatch a tool from that retry. A second tool request or empty retry gets a local clarification.
+
+Both approved routes use `handle_camera_request`. On success, `capture_image` saves `current_image.jpg` using `rpicam-still` and applies `camera_rotation`. `chat_and_respond` sends the original text and image to Moondream without chat history or fast routing. A vision response cannot trigger another capture. On capture failure, speak the local camera fallback and allow follow-up after playback; interruption or shutdown suppresses it.
 
 ## Timing logs
 
 The agent prefixes its logs with UTC wall time (milliseconds). `[TIME]` markers
 also include the turn ID, elapsed monotonic time since the detected wake word
-or accepted push-to-talk keypress, and `dt` since the previous marker for that
-turn. Turn 0 is startup/idle. `trigger` is logged when the worker receives the
+or accepted push-to-talk keypress, or estimated follow-up speech onset. `dt`
+is the gap since the previous marker for that turn. `trigger` is logged when the worker receives the
 trigger, so its elapsed time includes the trigger handoff. Wake `record_closed`
 logs `stop` and `detector`, plus `last_speech_audio` (offset in the captured
 audio) and `tail` (audio captured since that frame) when speech was detected.
 `whisper_preview_first` and `transcript_final` mark the draft and final text
-updates in the HUD. `turn_end` marks the main-loop boundary; already-running TTS can
-finish after it, with its original turn ID. For wake-score debug logs, set
-`BMO_DEBUG=1`.
+updates in the HUD. For wake-score debug logs, set `BMO_DEBUG=1`.
+
+- Turn 0 covers startup, standby and the window between turns: `follow_up_open`, `follow_up_speech_detected`, `follow_up_timeout` or `follow_up_cancelled`. Accepted speech gets a new `trigger source=FOLLOW_UP`; `follow_up_exit` belongs to that turn.
+- Measure trigger-to-output with the first `tts_audio_submit` elapsed time, not its `dt`. Compare `llm_first_content`, `tts_first_sentence`, `tts_queued`, `tts_start`, `tts_first_pcm` and `llm_done` on the same turn. Audio submission can precede `llm_done`. `tts_done` is per utterance, not proof of success; `turn_end` follows the worker's TTS wait.
+- For an unexpected return to standby, check `tool_intent_rejected`, `tool_retry_start` / `tool_retry_done`, `camera_failed` / `camera_fallback`, `record_failed` and `tts_failed` before attributing it to the timeout.
 
 ## Memory
 
-The live file is `memory.json`, not the roadmap's `chat_memory.json`. Index 0
-is the saved system message. A fresh history or reset uses `BASE_SYSTEM_PROMPT`
-plus `system_prompt_extras`. `save_chat_history` keeps that first message and
-up to 10 subsequent **messages**, not 10 user/assistant pairs.
+The live file is `memory.json`, not the roadmap's `chat_memory.json`. Startup builds `SYSTEM_PROMPT` from `system_prompt`, `system_prompt_extras` and `BASE_SYSTEM_PROMPT`, in that order. `load_chat_history` refreshes index 0 and keeps up to 10 saved user/assistant **messages**. Restart after prompt edits; do not wipe history to apply them.
 
-Text requests include `permanent_memory + session_memory + [user_msg]`.
-The current user message is not appended to `session_memory`. Streamed chat,
-tool summaries and `CHAT_FALLBACK` append assistant messages; direct fast
-actions do not. Do not assume complete turn pairs when testing follow-ups.
+Text calls use `_history() + [user_msg]`. `_history()` combines the system message with the latest 10 messages across loaded and session history. `_finish_reply(text, reply)` records a user/assistant pair only after successful playback, including spoken fast results and camera fallbacks. Retry and vision handoffs must not duplicate the pair. `save_chat_history` writes the bounded history on exit or reset.
 
 ## Audio
 
@@ -116,17 +119,13 @@ back to the volume threshold with the same timeouts.
 
 Piper is spawned per utterance: `./piper/piper --model <voice> --output-raw`. Playback is 22050 Hz mono int16, or resampled to the output device rate if 22050 is rejected.
 
-`queue_tts` stores `(text, timing)` for `_tts_worker`, which sets `tts_active`
-when it dequeues an item and clears it after `speak` finishes. `wait_for_tts`
-checks both the queue and `tts_active`, and can return early on interruption.
-Neither `llm_done` nor the displayed face proves playback has finished. Reuse
-this queue and its timing markers rather than starting a second Piper path.
+`queue_tts` stores `(text, timing)` and signals `tts_condition`. `_tts_worker` sets `tts_active` when dequeuing, calls `speak`, updates `playback_ok` and notifies waiters. `begin_turn` resets `playback_ok`; a failed utterance keeps it false for that turn. Except during shutdown, `wait_for_tts` requires both an empty queue and an inactive worker. Normal output drains on stream close; interruption aborts it. Do not add a fixed post-speech delay or a second playback path.
 
 Thinking clips loop from `sounds/thinking_sounds/` while `thinking_sound_active` is set. Music and TTS both use the output device, so thinking audio is cleared before a song.
 
 ## GUI states
 
-`core/state.py` defines the eight `BotStates` strings: `idle`, `listening`,
+`core/state.py` defines the nine `BotStates` strings: `idle`, `follow_up`, `listening`,
 `thinking`, `speaking`, `singing`, `error`, `capturing`, `warmup`.
 Each `BotGUI` owns one `StateManager`, initially `WARMUP`. The manager protects
 reads and writes with a lock. `current_state` and `is_state(state)` read it;
@@ -143,9 +142,11 @@ Tests that bypass `BotGUI.__init__` with `__new__` should initialize
 `bot.state_manager = StateManager(initial_state)` and drain scheduled callbacks
 before asserting a transition.
 
-PNGs in `faces/<state>/` are resized to 800×480 and cycled every 500 ms, except speaking (random frame, 50 ms) and singing (sequential, 100 ms). Missing art falls back to idle, then a blue frame.
+`load_animations` loads eight PNG sequences at 800×480 and aliases `FOLLOW_UP` to `LISTENING`. `update_animation` cycles every 500 ms except speaking (random frame, 50 ms) and singing (sequential, 100 ms). The loader can create a blue placeholder; the renderer uses idle for an absent or empty sequence.
 
-The transcript HUD opens on a wake-word turn. Click the face to show or hide
+For Milestone 3, distinguish the `SPEAKING` state from actual audio. It can start on the first visible token, before the first PCM block. `speak` reads 4096 bytes of mono int16 PCM at a time, sets `current_volume` to the absolute peak before optional output resampling, and resets it in cleanup. This is not RMS, not a `StateManager` field and not used for rendering. Preserve Tk thread ownership, the PNG fallback (especially singing), and the separate music stream.
+
+The transcript HUD opens on wake and follow-up turns. Click the face to show or hide
 the transcript, status line, and Exit button. Camera overlay appears during
 thinking and speaking when an image path is set. The **Stop singing** button
 is independent of the HUD.
@@ -157,8 +158,9 @@ is independent of the HUD.
 | `text_model` | Chat and warmup. Live value `qwen3:1.7b`. `setup.sh` still pulls `gemma3:1b`. |
 | `vision_model` | Image turns. Live value `moondream`. |
 | `voice_model` | Piper `--model`. Live value `piper/bmo.onnx`. |
-| `system_prompt_extras` | Appended to `BASE_SYSTEM_PROMPT`. |
-| `system_prompt` | Stored in `config.json` only. `agent.py` ignores it. |
+| `follow_up_timeout_sec` | Speech-start window. Numeric 0–60 seconds; 0 disables it. Missing or invalid values default to 6.0. |
+| `system_prompt` | BMO identity and personality. Missing, blank or non-string values use `DEFAULT_CONFIG`. |
+| `system_prompt_extras` | Concise spoken style and one clarifying question for vague requests. Same fallback rules. |
 | `camera_rotation` | Degrees applied after `rpicam-still`. Live value `180`. |
 | `chat_memory` | Present in config. The save/load path does not consult it. |
 | `input_device` / `input_sample_rate` | Mic selection. Live rate `44100`. |
@@ -170,3 +172,9 @@ is independent of the HUD.
 3. For a new action, update `VALID_TOOLS` and dispatch inside `BotGUI._execute_action_and_get_result`. Accept `value` or `query`. Return text or an existing sentinel; preserve the timing wrapper and caller's TTS handling.
 4. If the model should also invoke it, update `BASE_SYSTEM_PROMPT` with a JSON example. Test model routing separately from fast routing.
 5. Cover matches, misses, priority conflicts and exact request dictionaries in `tests/test_fast_actions.py`. Check actual call counts and timing in `tests/test_agent_timing.py`; camera handoff should not trigger text inference.
+
+## Regression checks
+
+Run `./venv/bin/python -B -m unittest discover -s tests -v` from the project root. Start with `test_follow_up.py`, `test_conversation_memory.py`, `test_sentence_streaming.py` and `test_camera_recovery.py` for Milestone 2 behavior. For rendering changes also check `test_state_manager.py`, `test_agent_timing.py` and `test_music_playback.py` under `tests/`.
+
+On the Pi, try a wake turn, a reply without the wake word, silence, a compound farewell, Enter for push-to-talk and Space during speech. Check that a forest adventure stays conversational and that an explicit photo request gets vision or a spoken failure. Verify the listening face, camera overlay and Stop singing button with the HUD hidden. Mocks do not validate physical playback or display timing.

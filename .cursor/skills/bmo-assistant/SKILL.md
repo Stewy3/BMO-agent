@@ -5,8 +5,9 @@ description: >-
   desktop assistant on a Raspberry Pi used as an on-device AI systems research
   project. Use when developing, debugging, or reviewing features for this
   agent, including agent.py, StateManager, BaseSkill plugins, fast actions,
-  Ollama, Whisper, Piper, wake word, faces, sounds, memory, config.json,
-  or the Raspberry Pi runtime.
+  wake word, Silero follow-up listening, Whisper, Ollama, streamed Piper TTS,
+  camera routing, faces, sounds, conversation memory, config.json, or the
+  Raspberry Pi runtime.
 ---
 
 # BMO assistant
@@ -15,11 +16,13 @@ BMO is a local, on-device desktop assistant. The character is BMO from Adventure
 
 Read [Design.md](../../../Design.md) in full before editing, then [architecture.md](architecture.md) for the running implementation. The design includes future modules. Work only on the requested milestone and files; never rewrite `agent.py` wholesale.
 
-Milestone 1 (state management and the skill registry) is merged into `main` and tested on the Pi. There is no wake-word-free follow-up window yet. Plain chat already queues speech during Ollama streaming; inspect that path before changing TTS.
+## Current baseline
+
+`main` includes Milestone 1 (state manager and skill registry), Milestone 2 (follow-up conversation, paired history and sentence-streamed TTS), and 2.1 (camera intent checks, recovery and compound farewells). The owner tested these changes on the Pi. The Milestone 2.1 baseline has 75 passing tests.
+
+Milestone 3 is next, not implemented. Tk still cycles PNGs. `BotGUI.current_volume` is a per-chunk peak, not an RMS envelope or a lip-sync signal. See [GUI states](architecture.md#gui-states) and [Audio](architecture.md#audio) before changing the renderer or playback.
 
 ## Research intent
-
-Edit this section when the research question changes.
 
 - Keep inference, speech recognition, wake word, and speech on the Pi. DuckDuckGo search is the existing network exception.
 - Prefer changes that can be observed: state logs, tool traces, latency, and failure modes. A feature that only "feels smarter" with no trace is incomplete.
@@ -49,12 +52,18 @@ Runtime that is installed on the Pi and not in git: `venv/`, `piper/` (binary an
 1. Keep `agent.py` responsible for turn orchestration and side effects. Tk owns widgets on the main thread; `safe_main_execution` runs on a daemon thread. Keep transcription, inference and playback off the UI thread.
 2. `core/state.py` owns `BotStates` and `StateManager`. Read `BotGUI.current_state`; request transitions through `BotGUI.set_state(...)`. Never assign `current_state` or bypass the Tk callback by writing to the manager from a worker.
 3. `fast_actions.py` checks `SKILLS` in order before text inference. Implement `BaseSkill` from `skills/base_skill.py` and register an instance for deterministic intents. Return an `ActionResult` request, not spoken text or a hardware side effect. See [Adding a tool](architecture.md#adding-a-tool) for the shared executor and model path.
-4. A new face state needs a `BotStates` constant in `core/state.py`, a `faces/<state>/` PNG sequence, and an entry in `BotGUI.load_animations`. The canvas is 800×480, fullscreen.
+4. Map each `BotStates` value to art in `BotGUI.load_animations`. `FOLLOW_UP` reuses the listening frames. Preserve the separate singing sequence, HUD, camera overlay and Stop singing button on the 800×480 fullscreen display.
 5. Sounds are random `.wav` picks from `sounds/<category>/`. Music uses `sounds/music_sounds/` and the `singing` state.
 6. Keep the Pi audio safeguards: `sd.stop()` before opening a new input stream, overflow treated as fatal so the listen loop falls back, nearest-neighbor resample for wake word, and the silence gate before OpenWakeWord `predict`.
-7. `config.json` key `system_prompt` is not read. The live prompt is `BASE_SYSTEM_PROMPT` in `agent.py` plus `system_prompt_extras`. Saved `memory.json` freezes the old system message until memory is reset. If you change personality, update the live prompt path and say that memory must be reset.
+7. `SYSTEM_PROMPT` combines `system_prompt`, `system_prompt_extras` and `BASE_SYSTEM_PROMPT` in that order. Restart to pick up changes. `load_chat_history` refreshes the system message without erasing conversation history; no memory reset is needed.
 8. Treat ALSA rate detection, microphone resampling and Piper playback as frozen unless explicitly in scope. `PIPER_RATE` is 22050 Hz for `piper/bmo.onnx`.
 9. Give new config keys safe defaults. Keep credentials out of `config.json` and Git.
+
+## Conversation safeguards
+
+- Reuse `VisibleText`, `SentenceBuffer` and the existing TTS worker. `SPEAKING` can start before Piper produces audio. Only `_finish_reply` after successful playback should invite a follow-up. Never open the mic on `llm_done` or between sentences.
+- `follow_up_timeout_sec` defaults to 6.0; 0 disables the window. It limits speech **onset**, not utterance duration. `FOLLOW_UP` (“Still listening...”) differs from wake-word standby (`IDLE`, “Waiting...”). Check whole-utterance exits only on final follow-up transcripts, before acknowledgement or routing.
+- Validate the original transcript with `has_camera_intent` on both fast and model paths, including aliases. Keep the single tool-free retry and spoken capture-failure fallback. An imaginary adventure is not a camera request.
 
 ## Personality and legal
 
@@ -64,8 +73,8 @@ This is a non-commercial fan project. Code is MIT. Do not add Adventure Time vid
 
 ## When you finish a change
 
-- For code changes, run `./venv/bin/python -B -m unittest discover -s tests -v` from the repo root. Check `tests/test_state_manager.py` for state and Tk timing, `tests/test_fast_actions.py` for registry behavior, and `tests/test_agent_timing.py` for turn integration.
+- For code changes, run `./venv/bin/python -B -m unittest discover -s tests -v` from the repo root. See [regression checks](architecture.md#regression-checks) for focused tests and Pi smoke checks.
 - Say which path you touched: fast action, model tool JSON, GUI state, audio, or config.
 - Say how to try it on the Pi (wake word or Enter for push-to-talk, Space to interrupt).
 - Call out anything you could not run here (microphone, camera, speaker, Ollama model missing).
-- Do not commit unless the user asks. Never commit `memory.json`, audio captures, `venv/`, `piper/`, or `whisper.cpp/`.
+- Do not commit unless the user asks. Never commit `memory.json`, session logs, captures, `venv/`, `piper/`, or `whisper.cpp/`.
