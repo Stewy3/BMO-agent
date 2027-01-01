@@ -170,3 +170,31 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(bot.session_memory[-2:], [
             {"role": "user", "content": "Look around"}, {"role": "assistant", "content": "A desk"},
         ])
+
+    def test_space_during_camera_fallback_prevents_follow_up_and_memory(self):
+        bot = self.bot
+        bot.capture_image = Mock(return_value=None)
+        bot.state_manager = StateManager(BotStates.SPEAKING)
+        bot.music_lock = threading.Lock()
+        bot.music_playback = None
+        bot.current_audio_process = Mock()
+        bot.recording_active = threading.Event()
+        bot.ptt_event = threading.Event()
+        speaking = threading.Event()
+
+        def speak(sentence, timing):
+            speaking.set()
+            return not bot.interrupted.wait(3)
+
+        bot.speak.side_effect = speak
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(bot.chat_and_respond, "Take a photo.")
+            self.assertTrue(speaking.wait(2))
+            self.assertFalse(result.done())
+            bot.handle_speaking_interrupt()
+            self.assertFalse(result.result(timeout=2))
+        bot.current_audio_process.terminate.assert_called_once()
+        bot.speak.assert_called_once()
+        self.assertIn("camera", bot.speak.call_args.args[0])
+        self.assertFalse(bot.session_memory)
+        self.chat.assert_not_called()

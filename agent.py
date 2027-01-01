@@ -248,6 +248,7 @@ def choose_input_samplerate(device, preferred=None):
 # --- SYSTEM PROMPT ---
 BASE_SYSTEM_PROMPT = """INSTRUCTIONS:
 - For a clear tool request (time, search, photo, music), output only the corresponding JSON.
+- Only request camera capture when explicitly asked to take a real photo or observe the physical surroundings. Imaginary adventures, stories and hypothetical questions are normal conversation.
 - If a request is ambiguous, ask one short question in normal text first.
 - If the user just wants to chat, reply with NORMAL TEXT.
 
@@ -283,12 +284,50 @@ error_sounds_dir = "sounds/error_sounds"
 music_sounds_dir = "sounds/music_sounds"
 
 
+def _spoken_words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text.casefold().replace("’", "").replace("'", "")))
+
+
+_BMO_NAME = r"(?:bmo|beemo|bee mo|b m o)"
+
+
 def is_exit_phrase(text: str) -> bool:
-    words = " ".join(re.findall(r"\w+", text.casefold().replace("’", "").replace("'", "")))
+    """Require the entire transcript to be a farewell, not a polite new request."""
+    name = rf"(?:{_BMO_NAME}|buddy|friend)"
+    closing = (
+        r"(?:(?:thanks|thank you)(?: for being here)?|thats (?:all|it)(?: for now)?|"
+        r"(?:im|i am) (?:done(?: talking)?|finished)|talk to you later|see you later|"
+        r"bye|good ?bye|stop|never ?mind)"
+    )
+    clause = rf"{closing}(?: {name})?"
     return bool(re.fullmatch(
-        r"(?:thanks|thank you|thats (?:all|it)|bye|good ?bye|stop|never ?mind)"
-        r"(?: (?:bmo|beemo|bee mo|b m o))?", words,
+        rf"(?:(?:ok(?:ay)?|alright|all right) )?(?:{name} )?{clause}(?: (?:and )?{clause})*",
+        _spoken_words(text),
     ))
+
+
+def has_camera_intent(text: str) -> bool:
+    """Authorize capture from the user's words, never the model's tool arguments."""
+    words = _spoken_words(text)
+    if re.search(r"\b(?:dont|do not|never|pretend|imagine|imaginary|hypothetical|if)\b", words):
+        return False
+    words = re.sub(
+        rf"^(?:(?:hey )?{_BMO_NAME} )?(?:please )?(?:(?:can|could|would|will) you )?(?:please )?",
+        "", words,
+    )
+    return bool(re.fullmatch(
+        r"(?:"
+        r"(?:take|snap|capture) (?:a |an )?(?:photo|picture|image|snapshot)(?: of .+)?|"
+        r"(?:use|check) (?:your|the) camera|"
+        r"(?:tell me )?what (?:do|can) you see(?: around you| in front of you| on my desk)?|"
+        r"(?:whats|what is) (?:in front of you|around you|on my desk)|"
+        r"look around|(?:look at|see) (?:me|this|my (?:desk|hand|face|room)|what (?:im|i am) holding)"
+        rf")(?: right now| now)?(?: please)?(?: {_BMO_NAME})?",
+        words,
+    ))
+
+
+CAMERA_ALIASES = {"look": "capture_image", "see": "capture_image"}
 
 
 class SentenceBuffer:
@@ -745,8 +784,7 @@ class BotGUI:
             "browser": "search_web",
             "news": "search_web",         
             "search_news": "search_web",
-            "look": "capture_image",
-            "see": "capture_image", 
+            **CAMERA_ALIASES,
             "check_time": "get_time",
             "play_song": "play_music",
             "music": "play_music",
@@ -1255,6 +1293,20 @@ class BotGUI:
             self.mark("camera_failed", extra=f"error={str(e)!r}")
             return None
 
+    def handle_camera_request(self, text: str) -> bool:
+        """Both approved camera routes share one capture and one final reply."""
+        if self.interrupted.is_set() or self.exiting:
+            return False
+        photo = self.capture_image()
+        if self.interrupted.is_set() or self.exiting:
+            return False
+        if photo:
+            return self.chat_and_respond(text, img_path=photo)
+        self.mark("camera_fallback")
+        return self._speak_reply(
+            text, "Oops! BMO's camera isn't working right now. Can you tell me what you see?"
+        )
+
     # =========================================================================
     # 5. CHAT & RESPOND
     # =========================================================================
@@ -1320,15 +1372,15 @@ class BotGUI:
         self.thinking_sound_active.set()
         threading.Thread(target=self._run_thinking_sound_loop, args=(self.timing,), daemon=True).start()
         
-        full_response_buffer = ""
-        sentence_buffer = SentenceBuffer()
-        visible = VisibleText()
-
         # -------------------------------------------------------------
         # FAST LOCAL ACTION ROUTER to bypass Ollama for simple commands
         # -------------------------------------------------------------
         if img_path is None:
             fast_action = detect_fast_action(text)
+            # A regex can also match a quoted or negated camera command.
+            if fast_action and fast_action["action"] == "capture_image" and not has_camera_intent(text):
+                self.mark("tool_intent_rejected", extra="action=capture_image source=fast_action")
+                fast_action = None
             if fast_action:
                 # Handle the fast action
                 self.mark("fast_action", extra=f"action={fast_action['action']}")
@@ -1341,18 +1393,15 @@ class BotGUI:
                     return
 
                 if tool_result == "IMAGE_CAPTURE_TRIGGERED":
-                    new_img_path = self.capture_image()
-                    if new_img_path:
-                        return self.chat_and_respond(text, img_path=new_img_path)
-                    return False
+                    return self.handle_camera_request(text)
 
                 if tool_result:
-                    self.set_state(BotStates.SPEAKING, "Speaking...")
-                    self.append_to_text(f"BOT: {tool_result}")
-                    self.queue_tts(tool_result)
-                    return self._finish_reply(text, tool_result)
+                    return self._speak_reply(text, tool_result)
 
-        try:
+        def stream_reply(messages):
+            full_response_buffer = ""
+            sentence_buffer = SentenceBuffer()
+            visible = VisibleText()
             self.mark("llm_start", extra=f"model={model_to_use} vision={bool(img_path)}")
             stream = self._model_responses(model_to_use, messages, stream=True, vision=bool(img_path))
             
@@ -1404,27 +1453,56 @@ class BotGUI:
 
             self.mark("llm_done", extra=f"interrupted={self.interrupted.is_set()} tool={is_action_mode}")
             self.thinking_sound_active.clear()
-            if self.interrupted.is_set() or self.exiting:
-                return False
-
-            if not is_action_mode:
+            if not is_action_mode and not self.interrupted.is_set() and not self.exiting:
                 enqueue(sentence_buffer.flush())
                 self.append_to_text("")
+            return full_response_buffer, is_action_mode
+
+        try:
+            full_response_buffer, is_action_mode = stream_reply(messages)
+            if self.interrupted.is_set() or self.exiting:
+                return False
+            if not is_action_mode:
                 return self._finish_reply(text, full_response_buffer)
 
             action_data = self.extract_json_from_text(full_response_buffer)
             if not action_data:
                 return False
+            action = action_data.get("action", "").lower().strip()
+            if CAMERA_ALIASES.get(action, action) == "capture_image":
+                if img_path:
+                    # A vision response must never request a second capture.
+                    return self._speak_reply(text, "BMO couldn't make that out. What do you see?")
+                if not has_camera_intent(text):
+                    self.mark("tool_intent_rejected", extra=f"action={action} source=model")
+                    # Replace the tool examples for one request only. Never pass
+                    # the retry back through dispatch, even if it names a different tool.
+                    chat_only = {
+                        "role": "system",
+                        "content": (
+                            f"{CURRENT_CONFIG['system_prompt']}\n{CURRENT_CONFIG['system_prompt_extras']}\n"
+                            "Continue the conversation in normal spoken text only. Do not use tools or JSON."
+                        ),
+                    }
+                    history = [m for m in messages if m["role"] != "system"]
+                    self.mark("tool_retry_start")
+                    try:
+                        reply, retry_tool = stream_reply([chat_only, *history])
+                    finally:
+                        self.mark("tool_retry_done")
+                    if self.interrupted.is_set() or self.exiting:
+                        return False
+                    if retry_tool or not reply.strip():
+                        return self._speak_reply(text, "BMO is curious. Can you tell me a little more?")
+                    return self._finish_reply(text, reply)
+
             result = self.execute_action_and_get_result(action_data)
             if not result or self.interrupted.is_set() or self.exiting:
                 return False
             if result == "ACTION_COMPLETE_NO_TTS":
                 return False
             if result == "IMAGE_CAPTURE_TRIGGERED":
-                if img_path:
-                    return False
-                photo = self.capture_image()
-                return self.chat_and_respond(text, img_path=photo) if photo else False
+                return self.handle_camera_request(text)
 
             fallbacks = {
                 "INVALID_ACTION": "I am not sure how to do that.",
@@ -1452,19 +1530,21 @@ class BotGUI:
                     return False
                 reply = summary["message"]["content"]
 
-            reply = VisibleText().feed(reply).strip()
-            if self.interrupted.is_set() or self.exiting or not reply:
-                return False
-            self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
-            self.append_to_text(f"BOT: {reply}")
-            self.queue_tts(reply)
-            return self._finish_reply(text, reply)
+            return self._speak_reply(text, VisibleText().feed(reply).strip(), img_path)
                 
         except Exception as e:
             self.thinking_sound_active.clear()
             self.mark("chat_failed", extra=f"error={str(e)!r}")
             self.set_state(BotStates.ERROR, "Brain Freeze!")
             return False
+
+    def _speak_reply(self, text, reply, img_path=None):
+        if self.interrupted.is_set() or self.exiting or not reply:
+            return False
+        self.set_state(BotStates.SPEAKING, "Speaking...", cam_path=img_path)
+        self.append_to_text(f"BOT: {reply}")
+        self.queue_tts(reply)
+        return self._finish_reply(text, reply)
 
     def _finish_reply(self, text=None, reply=None):
         """Only a completed, audible reply can invite another turn."""

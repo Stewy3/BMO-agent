@@ -49,11 +49,19 @@ class FollowUpTests(unittest.TestCase):
 
     def test_exit_phrases_are_whole_utterances(self):
         for phrase in ("Thanks, BMO!", "thank you, Beemo", "That’s ALL.", "That's it!",
-                       "bye", "Good bye.", "STOP!", "never mind", "Thanks B.M.O."):
+                       "bye", "Good bye.", "STOP!", "never mind", "Thanks B.M.O.",
+                       "Thanks Beemo. I'm done talking.", "Thank you, BMO, that's all.",
+                       "Okay, that's it for now.", "Thanks buddy, see you later.",
+                       "Alright BMO, goodbye.", "Thanks for being here.",
+                       "I'm finished", "I am done", "Talk to you later!",
+                       "That's all for now", "OK, Bee-mo, I'm done."):
             with self.subTest(phrase=phrase):
                 self.assertTrue(is_exit_phrase(phrase))
         for text in ("Thanks, but what about tomorrow?", "Stop the music.",
-                     "What does goodbye mean?", "Don't stop", ""):
+                     "What does goodbye mean?", "Don't stop", "",
+                     "Thanks, but I have another question.", "I'm done with my homework.",
+                     "Thanks BMO, can you tell me the time?", "I don't want to stop talking.",
+                     "Okay BMO", "Thanks for being here, can you help me?"):
             with self.subTest(text=text):
                 self.assertFalse(is_exit_phrase(text))
 
@@ -121,6 +129,21 @@ class FollowUpTests(unittest.TestCase):
         bot.transcribe_audio.return_value = "Thanks"
         bot.run_turn("WAKE")
         bot.chat_and_respond.assert_called_once_with("Thanks", img_path=None)
+
+    def test_compound_exit_in_follow_up_skips_ack_speech_and_history(self):
+        bot = self.bot
+        bot.session_memory = [{"role": "assistant", "content": "Ready?"}]
+        bot.record_voice_adaptive = Mock(return_value="input.wav")
+        bot.transcribe_audio.return_value = "Thanks Beemo. I'm done talking."
+        bot.begin_turn("FOLLOW_UP", None)
+        with self.assertLogs("bmo") as logs:
+            self.assertFalse(bot.run_turn("FOLLOW_UP"))
+        self.assertTrue(any("turn=1 follow_up_exit" in line for line in logs.output))
+        bot._play_ack.assert_not_called()
+        bot.chat_and_respond.assert_not_called()
+        self.assertFalse(bot.tts_queue)
+        self.assertEqual(bot.session_memory, [{"role": "assistant", "content": "Ready?"}])
+        self.assertEqual(bot.current_state, BotStates.IDLE)
 
     def test_space_closes_window_and_cancels_recording(self):
         bot = self.bot
